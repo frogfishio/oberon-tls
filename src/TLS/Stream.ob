@@ -1,0 +1,672 @@
+(** A connection, plain or protected with TLS 1.3, in one type and with the calls and statuses of Net.TCP. A loop that
+   was written for Net.TCP works with it under two rules:
+   - AN EVENT MEANS "TRY AGAIN", whatever its flags say. To read, the stream may have to send first, and the other way round. A loop
+     that reads only when the flag Readable is set can turn round for ever.
+   - Read until ReadSome says WouldBlock before each wait. See Watch.
+   Await is for those who have no loop: it waits for one stream, and neither rule matters. Call it before every step, not only
+   after WouldBlock, because it is what looks at the clock:
+
+     status := Stream.Connect(s, "www.example.org", 443, options, due, report);
+     ... write the question: Await, WriteSome, and again ...
+     ... read the whole answer: Await, ReadSome, and again, up to a size of your choice ...
+     REPEAT status := Stream.ShutdownWrite(s); ... Await ... UNTIL status # IO.WouldBlock;   the last bytes are out
+     status := Stream.Close(s)
+
+   Do not call ShutdownWrite before you have the answer: many servers end the connection at once when they hear it.
+
+   The statuses are those of IO and the ones below. The certificate of a protected connection is always checked, but
+   REVOCATION IS NOT, see TLS.Certificates. *)
+MODULE TLS.Stream;
+IMPORT Bytes, IO, TCP := Net.TCP, NS := Net.Status, E := Host.Events, Time, Dial := DNS.Dial, Ed25519 := Crypto.Ed25519,
+  Certificates := TLS.Certificates, Session := TLS.Session, Roots := TLS.Internal.Roots, P := TLS.Internal.Paths;
+
+CONST
+  (** From Watch and Modify: it is done, but there is no need to wait. Read or write now. *)
+  DataWaiting* = 100;
+  (** due has passed. The connection is still there: go on with another due, or Close it. After Connect there is
+      none. *)
+  TimedOut* = 101;
+  (** There is no connection here: never opened, closed, or Connect did not reach the server. *)
+  NotConnected* = 102;
+  (** The protection failed, and nothing goes through any more, now or later. Reason has the status of TLS.Session,
+      and Explain a sentence. *)
+  NotSecure* = 103;
+  (** From Secure: something came before the protection began. It cannot be trusted, and the connection has ended. *)
+  UnreadData* = 104;
+  (** There is not enough memory. *)
+  NoMemory* = 105;
+
+  (** What to wait for, as in Net.TCP: until there may be something to read. *)
+  Readable* = TCP.Readable;
+  (** What to wait for: until there may be room to write. *)
+  Writable* = TCP.Writable;
+  (** What to wait for: Readable or Writable. *)
+  Both* = TCP.Both;
+
+  WireSize = 16384; Token = 1;   (* LIMITS.md#one-read *)
+  MaxRounds = 4;              (* how often one call looks for data in the network. LIMITS.md#reads-in-one-call *)
+
+TYPE
+  (** One connection. A copy means the same one. When one is closed, all are NotConnected, for ever: no copy ever
+      reaches a later connection. *)
+  Stream* = RECORD id: INTEGER END;
+
+  (** roots: whom to trust. Load your own authorities straight into this field, with Certificates.LoadFile, Read or
+      Add. As soon as you have tried, ONLY WHAT IS IN IT COUNTS. If that is nothing, because the file is missing or
+      damaged, no connection is made: NotSecure with Session.NoOwnRoots. If your program reads the file itself, or a
+      setting decides whether there are any, call Certificates.OwnOnly. To trust the system as well, call
+      SystemRoots first and then add your own.
+      A list that nobody has touched means what the system trusts, which is the first of these files that is there:
+      /etc/ssl/cert.pem, /etc/ssl/certs/ca-certificates.crt, /etc/pki/tls/certs/ca-bundle.crt,
+      /etc/ssl/ca-bundle.pem. If that one cannot be used, none is tried after it: NotSecure with Session.BadRoots.
+      No environment variable changes that. The file is read once for each process.
+      protocols: what is spoken inside (ALPN), the best first, as "h2,http/1.1". *)
+  Options* = Session.Options;
+
+  (** What Connect or ConnectPlain came to. status is the result. dial tells about the name and the addresses. After
+      NotSecure, reason is a status of TLS.Session, and if that is NotTrusted, trust is one of TLS.Certificates.
+      text is one sentence for people. *)
+  Report* = RECORD
+    status*: INTEGER;         (* the same as the result *)
+    dial*: Dial.Report;       (* about the name and the addresses *)
+    reason*: INTEGER;         (* after NotSecure: a status of TLS.Session *)
+    trust*: INTEGER;          (* after Session.NotTrusted: a status of TLS.Certificates *)
+    text*: STRING             (* one sentence for people *)
+  END;
+
+  Handle = POINTER TO State;
+  State = RECORD
+    id: INTEGER; next: Handle;
+    tcp: TCP.Stream; open: BOOLEAN;                    (* the socket *)
+    secure: BOOLEAN; session: Session.Session;
+    wire: ARRAY WireSize OF BYTE; at, have: INTEGER;   (* came in, not yet given to the session *)
+    more: BOOLEAN;                                     (* the session can go on without another byte *)
+    out: ARRAY Session.MaxWire OF BYTE; sent, made: INTEGER;
+    stuck: INTEGER;                                    (* IO.Ok, or why nothing more can be sent *)
+    refused: INTEGER;                                  (* IO.Ok, or UnreadData *)
+    reason: INTEGER;                                   (* why no session came to be, or Session.Ok *)
+    note: STRING;                                      (* about the roots *)
+    events: E.Handle; watched: BOOLEAN;                (* the loop of the caller, and what he wants *)
+    interest, token: INTEGER;
+    registered: INTEGER;                               (* what the system was told *)
+    lost: INTEGER                                      (* IO.Ok, or why the system could not be told *)
+  END;
+
+  (** About the file with the authorities of the system. file is the one that was used, or that cannot be used, and
+      empty if none is there. leftOut tells how many certificates in it cannot be read. text is one sentence, if
+      there is something to say. *)
+  RootsReport* = Roots.Report;
+
+VAR streams: Handle; lastId: INTEGER;
+
+(** Back to the beginning: no protocols, and the authorities of the system are trusted. A new variable is like that
+    already, so you do not need this call, but for a variable that you use again. NEVER AFTER LOADING YOUR OWN: it
+    empties options.roots and forgets that you tried, and then the system is trusted without a word. *)
+PROCEDURE Defaults*(VAR options: Options);
+BEGIN Session.Defaults(options) END Defaults;
+
+(** One sentence for people about a status of this module or of IO. Explain knows more about a stream. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF status = IO.Ok THEN text := "The operation succeeded."
+  ELSIF status = IO.End THEN text := "The other side has sent everything."
+  ELSIF status = IO.Truncated THEN text := "The connection was cut before the other side said that it was done."
+  ELSIF status = IO.WouldBlock THEN text := "Nothing can be done at the moment."
+  ELSIF status = IO.Closed THEN text := "This side of the connection is closed."
+  ELSIF status = IO.InvalidRange THEN text := "A range, a port or a number makes no sense."
+  ELSIF status = IO.Busy THEN text := "The stream is in use already."
+  ELSIF status = DataWaiting THEN text := "There is something to read at once."
+  ELSIF status = TimedOut THEN text := "The time is over."
+  ELSIF status = NotConnected THEN text := "There is no connection."
+  ELSIF status = NotSecure THEN text := "The connection could not be protected."
+  ELSIF status = UnreadData THEN text := "The other side sent data before the protection began."
+  ELSIF status = NoMemory THEN text := "There is not enough memory."
+  ELSE text := "The connection failed." END;
+  RETURN text
+END Describe;
+
+(* ---- Streams and their numbers. A number is never given twice. ---- *)
+
+PROCEDURE Find(id: INTEGER): Handle;
+VAR s: Handle;
+BEGIN
+  s := streams; WHILE (s # NIL) & (s.id # id) DO s := s.next END;
+  RETURN s
+END Find;
+
+PROCEDURE HangUp(s: Handle);
+VAR ignored: INTEGER;
+BEGIN s.watched := FALSE; IF s.open THEN s.open := FALSE; ignored := TCP.Close(s.tcp) END END HangUp;
+
+(** Take over a TCP connection that stands. After Ok it belongs to s, and tcp is empty. After any other status it is
+   still yours. *)
+PROCEDURE Plain*(VAR s: Stream; VAR tcp: TCP.Stream): INTEGER;
+VAR new: Handle; none: TCP.Stream; status: INTEGER;
+BEGIN
+  IF Find(s.id) # NIL THEN status := IO.Busy
+  ELSE
+    NEW(new);
+    IF new = NIL THEN status := NoMemory
+    ELSE
+      new.tcp := tcp; new.open := TRUE; tcp := none;
+      INC(lastId); new.id := lastId; new.next := streams; streams := new; s.id := new.id; status := IO.Ok
+    END
+  END;
+  RETURN status
+END Plain;
+
+(* ---- Between the socket and the session ---- *)
+
+(* Send what the session has. Ok if all is gone, WouldBlock, or why it cannot be sent. *)
+PROCEDURE Flush(s: Handle): INTEGER;
+VAR status, n: INTEGER; more: BOOLEAN;
+BEGIN
+  status := s.stuck; more := status = IO.Ok;
+  WHILE more DO
+    IF s.sent = s.made THEN s.sent := 0; ASSERT(Session.Drain(s.session, s.out, 0, LEN(s.out), s.made) = Session.Ok) END;
+    IF s.made = 0 THEN more := FALSE
+    ELSE
+      status := TCP.WriteSome(s.tcp, s.out, s.sent, s.made - s.sent, n); INC(s.sent, n); more := status = IO.Ok;
+      IF ~more & (status # IO.WouldBlock) THEN s.stuck := status END
+    END
+  END;
+  RETURN status
+END Flush;
+
+(* Give the session more from the server, or let it go on with what it has. At most WireSize bytes, and one key agreement or signature.
+   FALSE if there was nothing to do. *)
+PROCEDURE Take(s: Handle): BOOLEAN;
+VAR status, result, n: INTEGER;
+BEGIN
+  status := IO.Ok;
+  IF ~s.more & (s.at = s.have) THEN
+    s.at := 0; s.have := 0; status := TCP.ReadSome(s.tcp, s.wire, 0, WireSize, n);
+    IF status = IO.Ok THEN s.have := n
+    ELSIF status # IO.WouldBlock THEN status := IO.End; n := Session.Cut(s.session) END
+  END;
+  IF s.more OR (s.at < s.have) THEN
+    result := Session.SupplySome(s.session, s.wire, s.at, s.have - s.at, n, s.more); INC(s.at, n);
+    IF (result # Session.Ok) & (result # Session.Again) THEN s.at := s.have END      (* After a failure the rest does not matter. *)
+  END;
+  RETURN status # IO.WouldBlock
+END Take;
+
+(* How often a call may take something in before it returns with WouldBlock, so that its caller can look at the clock however
+   fast the server sends. During the handshake it is once. What is left makes an event at once. *)
+PROCEDURE RoundsNow(s: Handle): INTEGER;
+VAR rounds: INTEGER;
+BEGIN
+  IF Session.Ready(s.session) THEN rounds := MaxRounds ELSE rounds := 1 END;
+  RETURN rounds
+END RoundsNow;
+
+(* What a status of the session means here. *)
+PROCEDURE Translate(status: INTEGER): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  IF status = Session.Ok THEN code := IO.Ok ELSIF status = Session.Again THEN code := IO.WouldBlock
+  ELSIF status = Session.Ended THEN code := IO.End ELSIF status = Session.Truncated THEN code := IO.Truncated
+  ELSIF status = Session.Closed THEN code := IO.Closed ELSE code := NotSecure END;
+  RETURN code
+END Translate;
+
+(* IO.Ok, or why the stream cannot be used at all. *)
+PROCEDURE Usable(s: Handle): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF s = NIL THEN status := NotConnected ELSIF s.refused # IO.Ok THEN status := s.refused
+  ELSIF s.reason # Session.Ok THEN status := NotSecure ELSE status := s.lost END;
+  RETURN status
+END Usable;
+
+(* ---- What the loop of the caller must wait for ---- *)
+
+(* Can the stream go on without the socket? *)
+PROCEDURE IsWaiting(s: Handle): BOOLEAN;
+RETURN s.secure & ((ODD(s.interest) OR ~Session.Ready(s.session)) & (s.more OR (s.at < s.have) OR Session.Waiting(s.session)) OR Session.Ready(s.session) & (s.stuck # IO.Ok) & (s.interest >= Writable))
+END IsWaiting;
+
+(* What the socket must be able to do before the stream can go on towards what the caller wants. If it can go on at once, this
+   includes Writable: nearly every socket is, so that the event comes at once. *)
+PROCEDURE Need(s: Handle): INTEGER;
+VAR reads, writes: BOOLEAN; need: INTEGER;
+BEGIN
+  need := s.interest;
+  IF s.secure THEN
+    reads := ODD(s.interest) OR ~Session.Ready(s.session);
+    writes := (s.sent < s.made) OR Session.Sending(s.session) OR (s.interest >= Writable) & Session.Ready(s.session);
+    writes := writes & (s.stuck = IO.Ok) OR IsWaiting(s); need := Readable*ORD(reads OR ~writes) + Writable*ORD(writes)
+  END;
+  RETURN need
+END Need;
+
+(* The need changes only inside the calls of this module, so each of them ends with this. *)
+PROCEDURE Arrange(s: Handle);
+VAR need, status: INTEGER;
+BEGIN
+  IF s.watched THEN
+    need := Need(s);
+    IF need # s.registered THEN
+      status := TCP.Modify(s.events, s.tcp, need, s.token);
+      IF status = IO.Ok THEN s.registered := need
+      ELSIF status = IO.Closed THEN s.watched := FALSE      (* The caller has closed his loop. *)
+      ELSE s.lost := status END                             (* Silence would let him wait for ever. *)
+    END
+  END
+END Arrange;
+
+(* ---- Opening ---- *)
+
+(** What the system trusts, as with empty options.roots, for example to add a certificate of your own to it with
+   Certificates.Add, or for a TLS.Session of your own. The result is a status of TLS.Session:
+     Ok        roots has at least one certificate. report.file is where they are from. report.leftOut tells how many in it
+               cannot be read
+     NoRoots   there is no such file. report.file is empty
+     BadRoots  report.file is there, but cannot be read or holds no certificate that can be used
+   For Ok they take the place of what was in roots, so call this before you add your own. Otherwise the certificates in roots are as before. report.text says what is wrong, and Session.Describe what to do.
+   The list counts as touched: see Options. *)
+PROCEDURE SystemRoots*(VAR roots: Certificates.List; VAR report: RootsReport): INTEGER;
+VAR result: INTEGER;
+BEGIN
+  result := Roots.System(roots, report);
+  IF result = Session.Ok THEN Certificates.OwnOnly(roots)
+  ELSIF result = Session.NoRoots THEN P.Mark(roots, Certificates.FileMissing, report.text) ELSE P.Mark(roots, Certificates.CannotRead, report.text) END;
+  RETURN result
+END SystemRoots;
+
+(* Why there is no connection with these roots of the caller. *)
+PROCEDURE NoneOwn(roots: Certificates.List): STRING;
+VAR text: STRING;
+BEGIN
+  IF Certificates.Fault(roots) = Certificates.Ok THEN text := "There is none of your own authorities to trust."
+  ELSE text := "Your own authorities could not be loaded: " + P.Why(roots) END;
+  RETURN text + " The ones of the system are not used in their place."
+END NoneOwn;
+
+(** Whether options.roots can be used, before you open a connection of your own for Secure: a wrong setting is then
+    told as such, also when the server cannot be reached. Connect asks this by itself.
+    Session.NoOwnRoots if somebody has begun to load his own authorities and there are none, and text is the
+    sentence that Explain would give. Otherwise Session.Ok and an empty text. It reads no file and says nothing about
+    the authorities of the system. *)
+PROCEDURE CheckRoots*(options: Options; VAR text: STRING): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Session.Ok; text := "";
+  IF (Certificates.Count(options.roots) = 0) & P.IsOwn(options.roots) THEN status := Session.NoOwnRoots; text := NoneOwn(options.roots) END;
+  RETURN status
+END CheckRoots;
+
+PROCEDURE Begin(VAR stream: Stream; host: STRING; options: Options; unread: INTEGER; pinned: BOOLEAN; key: Ed25519.PublicKey): INTEGER;
+VAR s: Handle; o: Options; about: Roots.Report; status, ignored: INTEGER;
+BEGIN
+  s := Find(stream.id); status := Usable(s);
+  IF status # IO.Ok THEN
+  ELSIF s.secure THEN status := IO.Busy
+  ELSIF unread # 0 THEN s.refused := UnreadData; status := UnreadData; HangUp(s)
+  ELSE
+    s.secure := TRUE; o := options; s.reason := Session.Ok;       (* From here on nothing goes out in the clear, whatever happens. *)
+    IF pinned THEN s.reason := Session.OpenPinned(s.session, key, host, o)
+    ELSE
+      s.reason := CheckRoots(o, s.note);
+      IF (s.reason = Session.Ok) & (Certificates.Count(o.roots) = 0) THEN s.reason := Roots.System(o.roots, about); s.note := about.text END;
+      IF s.reason = Session.Ok THEN s.reason := Session.Open(s.session, host, o, Certificates.Now()) END
+    END;
+    IF s.reason = Session.Ok THEN ignored := Flush(s); Arrange(s) ELSE status := NotSecure; HangUp(s) END
+  END;
+  RETURN status
+END Begin;
+
+(** Protect a plain connection from now on, as after STARTTLS. The certificate of the server must be for host. unread is
+   how many bytes you have read from this stream and not used yet, behind the answer that allows the change. Anybody on
+   the way could have put them there, so anything but 0 is UnreadData and ends the connection. Bytes that you have not
+   read are taken for TLS, and fail as such.
+   After Ok call Finish until it is not WouldBlock. After any failure but IO.Busy the stream lets nothing through:
+   it never becomes plain again. With options.roots that nobody touched the first call in a process reads a file. *)
+PROCEDURE Secure*(VAR s: Stream; host: STRING; options: Options; unread: INTEGER): INTEGER;
+VAR none: Ed25519.PublicKey;
+BEGIN RETURN Begin(s, host, options, unread, FALSE, none) END Secure;
+
+(** The same for the one server that has this key, and nobody else: see Session.OpenPinned. *)
+PROCEDURE SecurePinned*(VAR s: Stream; key: Ed25519.PublicKey; host: STRING; options: Options; unread: INTEGER): INTEGER;
+BEGIN RETURN Begin(s, host, options, unread, TRUE, key) END SecurePinned;
+
+(** Go on with the handshake. WouldBlock until the server has proved who it is, then Ok, and always Ok for a plain
+    stream. ReadSome and WriteSome go on with it as well.
+    One call does one key agreement or one signature at most, so that you can look at the clock. If there is more to
+    do at once, there is an event at once. NotSecure if the protection failed: see Reason. *)
+PROCEDURE Finish*(VAR stream: Stream): INTEGER;
+VAR s: Handle; status, ignored: INTEGER; took: BOOLEAN;
+BEGIN
+  s := Find(stream.id); status := Usable(s);
+  IF (status = IO.Ok) & s.secure THEN
+    ignored := Flush(s);
+    IF (Session.Status(s.session) = Session.Ok) & ~Session.Ready(s.session) THEN took := Take(s); ignored := Flush(s) END;
+    status := Translate(Session.Status(s.session));
+    IF (status = IO.Ok) & ~Session.Ready(s.session) THEN status := IO.WouldBlock END; Arrange(s)
+  END;
+  RETURN status
+END Finish;
+
+(* ---- Data ---- *)
+
+(** As Net.TCP.ReadSome: n bytes, at most count, into data from start on. WouldBlock if there are none now. IO.End after
+   the last one. A protected stream that was cut gives IO.Truncated: data may be missing. A plain one cannot tell. *)
+PROCEDURE ReadSome*(VAR stream: Stream; VAR data: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
+VAR s: Handle; status, ignored, left: INTEGER; more: BOOLEAN;
+BEGIN
+  n := 0; s := Find(stream.id); status := Usable(s);
+  IF status # IO.Ok THEN
+  ELSIF ~s.secure THEN status := TCP.ReadSome(s.tcp, data, start, count, n)
+  ELSIF ~Bytes.ValidRange(LEN(data), start, count) THEN status := IO.InvalidRange
+  ELSIF count > 0 THEN
+    left := RoundsNow(s);
+    REPEAT
+      ignored := Flush(s); status := Session.ReadSome(s.session, data, start, count, n);
+      more := (status = Session.Again) & (left > 0); IF more THEN more := Take(s); DEC(left) END
+    UNTIL ~more;
+    (* Reading can end in something to send: an alert, or the answer to a new key. *)
+    IF Session.Sending(s.session) THEN ignored := Flush(s) END;
+    status := Translate(status); Arrange(s)
+  END;
+  RETURN status
+END ReadSome;
+
+(** As Net.TCP.WriteSome: n of the count bytes were taken. THEY ARE TAKEN FOR GOOD: never offer them again, whatever the
+   status was, and do with data what you like. (OpenSSL wants the opposite.) Some of them may still wait inside, which
+   Unsent tells, and the next calls send them. WouldBlock, and n = 0, while there is no room or the server has not
+   proved who it is. *)
+PROCEDURE WriteSome*(VAR stream: Stream; data: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
+VAR s: Handle; status, ignored, left: INTEGER; more: BOOLEAN;
+BEGIN
+  n := 0; s := Find(stream.id); status := Usable(s);
+  IF status # IO.Ok THEN
+  ELSIF ~s.secure THEN status := TCP.WriteSome(s.tcp, data, start, count, n)
+  ELSIF ~Bytes.ValidRange(LEN(data), start, count) THEN status := IO.InvalidRange
+  ELSIF count > 0 THEN
+    left := RoundsNow(s);
+    REPEAT
+      more := FALSE; status := Flush(s);
+      IF status = IO.Ok THEN
+        status := Session.WriteSome(s.session, data, start, count, n);
+        more := (status = Session.Again) & ~Session.Ready(s.session) & (left > 0); IF more THEN more := Take(s); DEC(left) END;
+        status := Translate(status)
+      ELSIF Session.Status(s.session) # Session.Ok THEN status := Translate(Session.Status(s.session)) END
+    UNTIL ~more;
+    ignored := Flush(s); Arrange(s)
+  END;
+  RETURN status
+END WriteSome;
+
+(** Is there anything that WriteSome took, or a message of the protection itself, that the system has not? Then Close
+   would lose it. *)
+PROCEDURE Unsent*(stream: Stream): BOOLEAN;
+VAR s: Handle; is: BOOLEAN;
+BEGIN
+  s := Find(stream.id); is := FALSE;
+  IF s # NIL THEN IF s.secure THEN is := (s.sent < s.made) OR Session.Sending(s.session) END END;
+  RETURN is
+END Unsent;
+
+(** Send everything that is left and tell the other side that no more comes, in a protected stream with the message of TLS
+   for it. WouldBlock until all of it is gone: wait, and call it again. Then Ok.
+   NOT BEFORE YOU HAVE THE ANSWER to what you asked. You can still read afterwards, but many servers take this for the end
+   of the connection and drop it, with the answer. Say the end first only if the protocol above asks for it, as some do for
+   an upload.
+   Call Finish first: before the server has proved who it is this gives the connection up. *)
+PROCEDURE ShutdownWrite*(VAR stream: Stream): INTEGER;
+VAR s: Handle; status, ignored: INTEGER;
+BEGIN
+  s := Find(stream.id); status := Usable(s);
+  IF status # IO.Ok THEN
+  ELSIF ~s.secure THEN status := TCP.ShutdownWrite(s.tcp)
+  ELSE
+    (* The end takes its place behind what waits. A session that has failed cannot say it any more. *)
+    ignored := Session.ShutdownWrite(s.session); status := Flush(s);
+    IF (Session.Status(s.session) # Session.Ok) & (Session.Status(s.session) # Session.Closed) THEN status := Translate(Session.Status(s.session)) END;
+    Arrange(s)
+  END;
+  RETURN status
+END ShutdownWrite;
+
+(** Close at once and forget the connection, whatever its state. WHAT IS UNSENT IS LOST, and the server sees a connection that
+   was cut: use ShutdownWrite until it is Ok before this. NotConnected if there was none. *)
+PROCEDURE Close*(VAR stream: Stream): INTEGER;
+VAR s, before: Handle; status, n, i: INTEGER;
+BEGIN
+  s := Find(stream.id); stream.id := 0;
+  IF s = NIL THEN status := NotConnected
+  ELSE
+    status := IO.Ok;
+    IF s.secure & s.open THEN
+      status := Flush(s);
+      (* A system that closes with unread bytes, such as tickets, throws away what is on its way to the server. *)
+      i := 0; REPEAT status := TCP.ReadSome(s.tcp, s.wire, 0, WireSize, n); INC(i) UNTIL (status # IO.Ok) OR (i = 16)
+    END;
+    IF s.open THEN s.open := FALSE; status := TCP.Close(s.tcp) END;
+    Session.Close(s.session);
+    IF streams = s THEN streams := s.next
+    ELSE before := streams; WHILE before.next # s DO before := before.next END; before.next := s.next END;
+    FREE(s)
+  END;
+  RETURN status
+END Close;
+
+(* ---- Waiting ---- *)
+
+PROCEDURE Register(VAR events: E.Handle; s: Handle; interest, token: INTEGER; new: BOOLEAN): INTEGER;
+VAR status, need, oldInterest: INTEGER;
+BEGIN
+  status := Usable(s);
+  IF status # IO.Ok THEN
+  ELSIF (interest < Readable) OR (interest > Both) THEN status := IO.InvalidRange
+  ELSE
+    oldInterest := s.interest; s.interest := interest; need := Need(s);
+    IF new THEN status := TCP.Watch(events, s.tcp, need, token) ELSE status := TCP.Modify(events, s.tcp, need, token) END;
+    IF status = IO.Ok THEN
+      s.events := events; s.watched := TRUE; s.token := token; s.registered := need;
+      IF IsWaiting(s) THEN status := DataWaiting END
+    ELSE s.interest := oldInterest END
+  END;
+  RETURN status
+END Register;
+
+(** As in Net.TCP. What the system is told is what the stream needs next, and the stream changes that by itself, inside the
+   other calls. So call Modify only when you want something else. An event means "try again", whatever its flags say.
+   DataWaiting: it is done, but what you want is here already.
+   READ UNTIL ReadSome SAYS WouldBlock BEFORE EACH WAIT. What is left unread lies decrypted inside, where the system does not
+   see it. The stream still makes an event for it, but not while the way to the server is full. If the server then waits
+   for you to read, both wait for ever. LOOK AT THE CLOCK BETWEEN TWO READS: if the server sends faster than you read,
+   WouldBlock never comes.
+   One loop at a time: Busy if another one watches the stream. The stream forgets a loop that was closed. *)
+PROCEDURE Watch*(VAR events: E.Handle; VAR stream: Stream; interest, token: INTEGER): INTEGER;
+VAR s: Handle; status: INTEGER;
+BEGIN
+  s := Find(stream.id); status := IO.Ok;
+  IF s # NIL THEN
+    IF s.watched THEN s.watched := TCP.Modify(s.events, s.tcp, s.registered, s.token) # IO.Closed END;
+    IF s.watched THEN status := IO.Busy END
+  END;
+  IF status = IO.Ok THEN status := Register(events, s, interest, token, TRUE) END;
+  RETURN status
+END Watch;
+
+(** Wait for something else than before: Readable, Writable or Both. DataWaiting as for Watch. *)
+PROCEDURE Modify*(VAR events: E.Handle; VAR stream: Stream; interest, token: INTEGER): INTEGER;
+BEGIN RETURN Register(events, Find(stream.id), interest, token, FALSE) END Modify;
+
+(** Take the stream out of this loop. The connection stays. *)
+PROCEDURE Unwatch*(VAR events: E.Handle; VAR stream: Stream): INTEGER;
+VAR s: Handle; status: INTEGER;
+BEGIN
+  s := Find(stream.id);
+  IF s = NIL THEN status := NotConnected
+  ELSE status := TCP.Unwatch(events, s.tcp); IF status = IO.Ok THEN s.watched := FALSE END END;
+  RETURN status
+END Unwatch;
+
+(** Wait until it is worth trying again. Ok, TimedOut once due has passed, or a failure. Each call looks at due first,
+    also when there is something to read at once.
+    ONLY THIS CALL KNOWS due: ReadSome and WriteSome do not look at the clock. A loop that calls Await before every
+    ReadSome ends at due, however fast the server sends. One that calls it only after WouldBlock does not: a server
+    that sends faster than you read never lets it come to that. Nor does due bound the memory: say yourself how much
+    you want to keep.
+    For events that watch this stream and nothing else. Use one due for a whole conversation, or a new one for each
+    step, as you like. *)
+PROCEDURE Await*(VAR events: E.Handle; VAR stream: Stream; interest, token: INTEGER; due: Time.Instant): INTEGER;
+VAR clock: Time.Clock; now: Time.Instant; left: Time.Duration; status, key, flags: INTEGER;
+BEGIN
+  status := IO.WouldBlock;
+  WHILE status = IO.WouldBlock DO
+    (* First of all, so that a server that always has something cannot keep anybody for ever. *)
+    Time.Now(clock, now);
+    IF Time.Expired(now, due) THEN status := TimedOut
+    ELSE
+      status := Modify(events, stream, interest, token);
+      IF status = DataWaiting THEN status := IO.Ok
+      ELSIF status = IO.Ok THEN Time.Remaining(now, due, left); status := NS.FromHost(E.Wait(events, Time.WaitMillis(left), key, flags)) END
+    END
+  END;
+  RETURN status
+END Await;
+
+(* ---- What is known ---- *)
+
+(** TRUE once the server has proved who it is and everything goes through TLS. FALSE for a plain stream, and during
+   the handshake, when WriteSome takes nothing. *)
+PROCEDURE IsProtected*(stream: Stream): BOOLEAN;
+VAR s: Handle; is: BOOLEAN;
+BEGIN
+  s := Find(stream.id); is := FALSE; IF s # NIL THEN is := s.secure & Session.Ready(s.session) END;
+  RETURN is
+END IsProtected;
+
+(** Why the protection failed: a status of TLS.Session, Session.Ok if it did not. *)
+PROCEDURE Reason*(stream: Stream): INTEGER;
+VAR s: Handle; reason: INTEGER;
+BEGIN
+  s := Find(stream.id); reason := Session.Ok;
+  IF s # NIL THEN IF s.secure THEN reason := s.reason; IF reason = Session.Ok THEN reason := Session.Status(s.session) END END END;
+  RETURN reason
+END Reason;
+
+(** One sentence for people about how the stream stands. It is safe to print. *)
+PROCEDURE Explain*(stream: Stream): STRING;
+VAR s: Handle; text: STRING;
+BEGIN
+  s := Find(stream.id);
+  IF (s = NIL) OR (Usable(s) = UnreadData) THEN text := Describe(Usable(s))
+  ELSIF (s.reason = Session.NoRoots) OR (s.reason = Session.BadRoots) OR (s.reason = Session.NoOwnRoots) THEN
+    text := s.note;
+    IF s.reason = Session.NoOwnRoots THEN
+    ELSIF s.reason = Session.NoRoots THEN text := text + " Install the certificates of the system, on Linux mostly the package ca-certificates, or set options.roots."
+    ELSE text := text + " Repair it, or set options.roots." END
+  ELSIF s.reason # Session.Ok THEN text := Session.Describe(s.reason)
+  ELSIF s.secure THEN
+    text := Session.Explain(s.session);
+    (* The missing issuer may be one that was left out. *)
+    IF (s.note # "") & (Session.Trust(s.session) = Certificates.UnknownIssuer) THEN text := text + (" " + s.note) END
+  ELSE text := "The connection is not protected." END;
+  RETURN text
+END Explain;
+
+(* These say what Session.Protocol, Session.Peer, Session.Trust and Session.Export do. *)
+
+(** Which of options.protocols the server chose. Empty if it chose none, or if the stream is plain or not protected
+    yet. *)
+PROCEDURE Protocol*(stream: Stream): STRING;
+VAR s: Handle; text: STRING;
+BEGIN s := Find(stream.id); IF s # NIL THEN text := Session.Protocol(s.session) END; RETURN text END Protocol;
+
+(** The certificate of the server. FALSE for a plain stream and before the server has proved who it is. *)
+PROCEDURE Peer*(stream: Stream; VAR certificate: Certificates.Certificate): BOOLEAN;
+VAR s: Handle; has: BOOLEAN;
+BEGIN s := Find(stream.id); has := FALSE; IF s # NIL THEN has := Session.Peer(s.session, certificate) END; RETURN has END Peer;
+
+(** After Reason said Session.NotTrusted: what is wrong with the certificate, a status of TLS.Certificates. *)
+PROCEDURE Trust*(stream: Stream): INTEGER;
+VAR s: Handle; none: Session.Session; status: INTEGER;
+BEGIN s := Find(stream.id); IF s # NIL THEN status := Session.Trust(s.session) ELSE status := Session.Trust(none) END; RETURN status END Trust;
+
+(** Fill secret with bytes that only the two ends of this connection can know, as Session.Export does. For protocols
+    that tie a login to the connection. TRUE for a protected stream only. *)
+PROCEDURE Export*(stream: Stream; label: STRING; VAR secret: ARRAY OF BYTE): BOOLEAN;
+VAR s: Handle; ok: BOOLEAN;
+BEGIN s := Find(stream.id); ok := FALSE; IF s # NIL THEN ok := Session.Export(s.session, label, secret) = Session.Ok END; RETURN ok END Export;
+
+(* ---- From a name to a connection ---- *)
+
+PROCEDURE Reach(VAR stream: Stream; host: STRING; port: INTEGER; due: Time.Instant; VAR report: Report): INTEGER;
+VAR clock: Time.Clock; now: Time.Instant; left: Time.Duration; o: Dial.Options; tcp: TCP.Stream; fresh: Report; status, code, ignored: INTEGER;
+BEGIN
+  report := fresh; Time.Now(clock, now);
+  IF Find(stream.id) # NIL THEN status := IO.Busy
+  ELSIF Time.Expired(now, due) THEN status := TimedOut
+  ELSE
+    Time.Remaining(now, due, left); Dial.Defaults(o); o.millis := Time.WaitMillis(left);
+    code := Dial.Connect(tcp, host, port, o, report.dial);
+    IF code = Dial.Ok THEN
+      status := Plain(stream, tcp); IF status # IO.Ok THEN ignored := TCP.Close(tcp) END
+    ELSE
+      Time.Now(clock, now); report.text := Dial.Describe(code, report.dial);
+      IF code = Dial.InvalidRange THEN status := IO.InvalidRange
+      ELSIF (code = Dial.TimedOut) OR Time.Expired(now, due) THEN status := TimedOut
+      ELSE status := NotConnected END
+    END
+  END;
+  RETURN status
+END Reach;
+
+(** Connect WITHOUT ANY PROTECTION, for example before STARTTLS: see Secure. As Connect otherwise. *)
+PROCEDURE ConnectPlain*(VAR s: Stream; host: STRING; port: INTEGER; due: Time.Instant; VAR report: Report): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Reach(s, host, port, due, report); report.status := status;
+  IF report.text = "" THEN report.text := Describe(status) END;
+  RETURN status
+END ConnectPlain;
+
+(** Look host up, connect to the first of its addresses that takes the connection, and let the server prove who it
+    is. It waits for all of this, until due at the latest. The certificate must be for host. If the server turns out
+    to be the wrong one, no other address is tried.
+    After Ok data can go both ways. After any other status there is no connection, and report tells why. With roots
+    of your own that could not be loaded it is NotSecure at once, and nobody is asked for anything.
+    due can be passed by one key agreement or one signature, which cannot be interrupted, and by the system's search
+    for the name. *)
+PROCEDURE Connect*(VAR s: Stream; host: STRING; port: INTEGER; options: Options; due: Time.Instant; VAR report: Report): INTEGER;
+VAR events: E.Handle; status, ignored: INTEGER; fresh: Report;
+BEGIN
+  report := fresh;
+  IF Find(s.id) # NIL THEN status := IO.Busy
+  ELSE
+    status := CheckRoots(options, report.text);
+    IF status = Session.Ok THEN status := Reach(s, host, port, due, report)
+    ELSE report.reason := status; report.trust := Certificates.NoCertificate; status := NotSecure END
+  END;
+  IF status = IO.Ok THEN
+    status := NS.FromHost(E.Create(events));
+    IF status = IO.Ok THEN
+      status := Secure(s, host, options, 0);
+      IF status = IO.Ok THEN
+        status := Watch(events, s, Both, Token); IF status = DataWaiting THEN status := IO.Ok END;
+        IF status = IO.Ok THEN
+          status := Finish(s);
+          WHILE status = IO.WouldBlock DO
+            status := Await(events, s, Both, Token, due); IF status = IO.Ok THEN status := Finish(s) END
+          END;
+          ignored := Unwatch(events, s)
+        END
+      END;
+      ignored := E.Close(events)
+    END;
+    IF status = IO.Ok THEN report.text := Describe(status)
+    ELSE
+      report.reason := Reason(s); report.trust := Trust(s);
+      IF status = NotSecure THEN report.text := Explain(s) ELSE report.text := Describe(status) END;
+      ignored := Close(s)
+    END
+  END;
+  report.status := status; IF report.text = "" THEN report.text := Describe(status) END;
+  RETURN status
+END Connect;
+END TLS.Stream.

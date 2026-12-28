@@ -1,0 +1,44 @@
+MODULE Main;
+(* Ask one server for its first page, over TLS, and print the answer. *)
+IMPORT Stream := TLS.Stream, E := Host.Events, NS := Net.Status, Bytes, Managed := Bytes.Managed, IO, IO.Console, Text, Time;
+
+CONST Server = "www.example.org"; Token = 1; MaxPage = 1000000;   (* bytes *)
+
+VAR s: Stream.Stream; options: Stream.Options; report: Stream.Report; events: E.Handle; clock: Time.Clock; now, due: Time.Instant; limit: Time.Duration;
+    data: ARRAY 4096 OF BYTE; all: Bytes.Range; request, page, part: BYTES; text: STRING; status, at, n: INTEGER;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Time.Now(clock, now); ASSERT(Time.Seconds(30, limit) & Time.Deadline(now, limit, due));   (* 30 seconds for everything *)
+  (* options is new, so it trusts what the system trusts, until something is loaded into options.roots. *)
+  status := Stream.Connect(s, Server, 443, options, due, report);
+  IF status # IO.Ok THEN text := report.text
+  ELSE
+    (* From here on only this server can read what you send. Call Await before every step: it waits, and it says TimedOut once due
+       has passed, also if the server never stops sending. *)
+    ASSERT(NS.FromHost(E.Create(events)) = IO.Ok); status := Stream.Watch(events, s, Stream.Both, Token);
+    IF status = Stream.DataWaiting THEN status := IO.Ok END;
+    request := Text.Encode("GET / HTTP/1.0\r\nHost: " + (Server + "\r\n\r\n"));
+    all.count := LEN(request); ASSERT(Managed.CopyFrom(request, all, data, 0)); at := 0;
+    WHILE (status = IO.Ok) & (at < LEN(request)) DO
+      status := Stream.Await(events, s, Stream.Writable, Token, due);
+      IF status = IO.Ok THEN status := Stream.WriteSome(s, data, at, LEN(request) - at, n); INC(at, n) END;
+      IF status = IO.WouldBlock THEN status := IO.Ok END
+    END;
+    WHILE (status = IO.Ok) & (LEN(page) <= MaxPage) DO
+      status := Stream.Await(events, s, Stream.Readable, Token, due);
+      IF status = IO.Ok THEN
+        status := Stream.ReadSome(s, data, 0, LEN(data), n);
+        IF n > 0 THEN ASSERT(Managed.Freeze(data, n, part) = Managed.Ok); page := page + part END;
+        IF status = IO.WouldBlock THEN status := IO.Ok END
+      END
+    END;
+    n := Stream.Close(s); n := E.Close(events);
+    IF status = IO.Ok THEN text := "The page has more than " + (Text.FromInt(MaxPage) + " bytes.")
+    ELSIF status # IO.End THEN text := Stream.Describe(status)             (* IO.End: the server has sent everything. *)
+    ELSIF Text.Decode(page, text, at) # 0 THEN text := Text.FromInt(LEN(page)) + " bytes" END
+  END;
+  ASSERT(Console.PrintLine(text) = IO.Ok);
+  RETURN ORD(status # IO.End)
+END main;
+END Main.

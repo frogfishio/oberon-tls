@@ -1,0 +1,191 @@
+MODULE TLS.Internal.DER;
+
+(* Private to this package. Reads the strict form of ASN.1, DER of X.690, from ranges of one BYTES value.
+   A length in more bytes than it needs, the indefinite length and a tag of several bytes are refused.
+   Hostile data gives FALSE and never a trap. *)
+IMPORT Bytes, Managed := Bytes.Managed;
+
+CONST
+  Boolean* = 1; Integer* = 2; BitString* = 3; OctetString* = 4; Null* = 5; ObjectId* = 6;
+  Sequence* = 30H; Set* = 31H;
+
+(* The first value of rest: its tag byte and its content. rest then begins behind it.
+   Nothing changes when there is no whole value. *)
+PROCEDURE Next*(data: BYTES; VAR rest: Bytes.Range; VAR tag: INTEGER; VAR part: Bytes.Range): BOOLEAN;
+VAR at, stop, length, more: INTEGER; ok: BOOLEAN;
+BEGIN
+  at := rest.start; stop := rest.start + rest.count;
+  ok := (rest.count >= 2) & (data[at] MOD 32 # 31);   (* LIMITS.md#fixed-by-the-standard *)
+  IF ok THEN
+    length := data[at + 1]; INC(at, 2);
+    IF length >= 128 THEN   (* LIMITS.md#fixed-by-the-standard *)
+      more := length - 128; length := 0;
+      ok := (more >= 1) & (more <= 4) & (more <= stop - at);   (* LIMITS.md#what-an-integer-holds *)
+      IF ok THEN
+        ok := data[at] # 0;
+        WHILE more > 0 DO length := 256*length + data[at]; INC(at); DEC(more) END;
+        ok := ok & (length >= 128)   (* LIMITS.md#fixed-by-the-standard *)
+      END
+    END;
+    ok := ok & (length <= stop - at)
+  END;
+  IF ok THEN
+    tag := data[rest.start]; part.start := at; part.count := length;
+    rest.start := at + length; rest.count := stop - rest.start
+  END;
+  RETURN ok
+END Next;
+
+(* Does rest hold the beginning of a value that goes on behind its end? *)
+PROCEDURE Cut*(data: BYTES; rest: Bytes.Range): BOOLEAN;
+VAR length, more, i: INTEGER; cut: BOOLEAN;
+BEGIN
+  cut := rest.count < 2;   (* LIMITS.md#fixed-by-the-standard *)
+  IF ~cut THEN
+    length := data[rest.start + 1]; more := 0;
+    IF (length > 128) & (length <= 132) THEN more := length - 128; length := 0 END;   (* LIMITS.md#fixed-by-the-standard LIMITS.md#what-an-integer-holds *)
+    cut := 2 + more > rest.count;
+    IF ~cut & (length < 128) THEN   (* LIMITS.md#fixed-by-the-standard *)
+      FOR i := 1 TO more DO length := 256*length + data[rest.start + 1 + i] END;
+      cut := length > rest.count - 2 - more
+    END
+  END;
+  RETURN cut
+END Cut;
+
+(* Does rest begin with this tag? *)
+PROCEDURE At*(data: BYTES; rest: Bytes.Range; tag: INTEGER): BOOLEAN;
+VAR here: BOOLEAN;
+BEGIN
+  here := rest.count > 0;
+  IF here THEN here := data[rest.start] = tag END;
+  RETURN here
+END At;
+
+(* Next for a value that must have this tag. *)
+PROCEDURE Take*(data: BYTES; VAR rest: Bytes.Range; tag: INTEGER; VAR part: Bytes.Range): BOOLEAN;
+VAR found: INTEGER;
+BEGIN RETURN At(data, rest, tag) & Next(data, rest, found, part) END Take;
+
+(* An INTEGER that is not negative, without the zero that keeps it positive. So 0 is empty. *)
+PROCEDURE TakeNatural*(data: BYTES; VAR rest, part: Bytes.Range): BOOLEAN;
+VAR whole: Bytes.Range; ok: BOOLEAN;
+BEGIN
+  ok := Take(data, rest, Integer, whole);
+  IF ok THEN ok := whole.count > 0 END;
+  IF ok THEN ok := data[whole.start] < 128 END;
+  IF ok THEN
+    IF data[whole.start] = 0 THEN
+      IF whole.count > 1 THEN ok := data[whole.start + 1] >= 128 END;
+      INC(whole.start); DEC(whole.count)
+    END;
+    part := whole
+  END;
+  RETURN ok
+END TakeNatural;
+
+(* An INTEGER that may be negative, as it stands: in two's complement without a needless byte. *)
+PROCEDURE TakeInteger*(data: BYTES; VAR rest, part: Bytes.Range): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := Take(data, rest, Integer, part) & (part.count > 0);
+  IF ok & (part.count > 1) THEN
+    ok := ~((data[part.start] = 0) & (data[part.start + 1] < 128)) & ~((data[part.start] = 255) & (data[part.start + 1] >= 128))
+  END;
+  RETURN ok
+END TakeInteger;
+
+(* A natural INTEGER as a number. A larger one than 2^31 - 1 becomes 2^31 - 1. *)
+PROCEDURE TakeCount*(data: BYTES; VAR rest: Bytes.Range; VAR value: INTEGER): BOOLEAN;
+VAR part: Bytes.Range; i: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := TakeNatural(data, rest, part);
+  IF ok THEN
+    value := 0;
+    IF part.count > 3 THEN value := 7FFFFFFFH
+    ELSE FOR i := part.start TO part.start + part.count - 1 DO value := 256*value + data[i] END END
+  END;
+  RETURN ok
+END TakeCount;
+
+(* BOOLEAN DEFAULT FALSE. DER leaves the default out and writes TRUE as 255, so nothing else is right. *)
+PROCEDURE TakeFlag*(data: BYTES; VAR rest: Bytes.Range; VAR value: BOOLEAN): BOOLEAN;
+VAR part: Bytes.Range; ok: BOOLEAN;
+BEGIN
+  ok := TRUE; value := FALSE;
+  IF At(data, rest, Boolean) THEN
+    ok := Take(data, rest, Boolean, part) & (part.count = 1);
+    IF ok THEN ok := data[part.start] = 255; value := ok END
+  END;
+  RETURN ok
+END TakeFlag;
+
+(* A BIT STRING of whole bytes. *)
+PROCEDURE TakeBytes*(data: BYTES; VAR rest, part: Bytes.Range): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := Take(data, rest, BitString, part) & (part.count >= 1);
+  IF ok THEN ok := data[part.start] = 0; INC(part.start); DEC(part.count) END;
+  RETURN ok
+END TakeBytes;
+
+(* An OBJECT IDENTIFIER, well-formed. *)
+PROCEDURE TakeName*(data: BYTES; VAR rest, part: Bytes.Range): BOOLEAN;
+VAR i: INTEGER; first, ok: BOOLEAN;
+BEGIN
+  ok := Take(data, rest, ObjectId, part) & (part.count > 0); first := TRUE; i := 0;
+  WHILE ok & (i < part.count) DO
+    ok := ~first OR (data[part.start + i] # 128);
+    first := data[part.start + i] < 128; INC(i)
+  END;
+  RETURN ok & first
+END TakeName;
+
+PROCEDURE Digit(ch: CHAR): INTEGER;
+VAR value: INTEGER;
+BEGIN
+  IF ch >= "A" THEN value := ORD(ch) - ORD("A") + 10 ELSE value := ORD(ch) - ORD("0") END;
+  RETURN value
+END Digit;
+
+(* Are these bytes the ones written as capital hexadecimal digits? *)
+PROCEDURE Is*(data: BYTES; part: Bytes.Range; digits: STRING): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  i := 0;
+  IF LEN(digits) = 2*part.count THEN
+    WHILE (i < part.count) & (data[part.start + i] = 16*Digit(digits[2*i]) + Digit(digits[2*i + 1])) DO INC(i) END
+  END;
+  RETURN (i = part.count) & (LEN(digits) = 2*part.count)
+END Is;
+
+(* Below, at or above 0 as the bytes of a come before, are, or come after those of b. *)
+PROCEDURE Order*(data: BYTES; a: Bytes.Range; other: BYTES; b: Bytes.Range): INTEGER;
+VAR i, order: INTEGER;
+BEGIN
+  i := 0;
+  WHILE (i < a.count) & (i < b.count) & (data[a.start + i] = other[b.start + i]) DO INC(i) END;
+  IF (i < a.count) & (i < b.count) THEN order := data[a.start + i] - other[b.start + i]
+  ELSE order := a.count - b.count END;
+  RETURN order
+END Order;
+
+PROCEDURE Same*(data: BYTES; a: Bytes.Range; other: BYTES; b: Bytes.Range): BOOLEAN;
+BEGIN RETURN (a.count = b.count) & (Order(data, a, other, b) = 0) END Same;
+
+(* The bytes of a range as a value of their own. *)
+PROCEDURE Copy*(data: BYTES; part: Bytes.Range): BYTES;
+VAR block: ARRAY 1024 OF BYTE; next: Bytes.Range; piece, all: BYTES; left: INTEGER;   (* LIMITS.md#pieces-of-work *)
+BEGIN
+  next.start := part.start; left := part.count;
+  WHILE left > 0 DO
+    next.count := left;
+    IF next.count > LEN(block) THEN next.count := LEN(block) END;
+    ASSERT(Managed.CopyFrom(data, next, block, 0));
+    ASSERT(Managed.Freeze(block, next.count, piece) = Managed.Ok);
+    all := all + piece;
+    INC(next.start, next.count); DEC(left, next.count)
+  END;
+  RETURN all
+END Copy;
+END TLS.Internal.DER.

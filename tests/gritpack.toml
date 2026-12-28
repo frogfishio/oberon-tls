@@ -1,0 +1,13 @@
+[package]
+name = "@oberon/tls-client"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+files = ["src/**"]
+
+[dependencies]
+"@oberon/encoding" = "^1.0.1"
+"@oberon/tls" = "^1.0.0"
+"@oberon/crypto" = "^1.0.0"
+"@oberon/dns" = "^1.0.0"
+"@oberon/stdlib" = "^1.0.0"

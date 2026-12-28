@@ -1,0 +1,14 @@
+MODULE TLS.Internal.Places;
+
+(* Private to this package. Where a system keeps the certificates that it trusts. A module of its own, so that a test can
+   put another one in its place and a program cannot change anything here. *)
+TYPE Paths* = ARRAY 4 OF STRING;   (* LIMITS.md#files-of-the-system *)
+
+PROCEDURE Get*(VAR paths: Paths);
+BEGIN
+  paths[0] := "/etc/ssl/cert.pem";                        (* macOS, Alpine *)
+  paths[1] := "/etc/ssl/certs/ca-certificates.crt";       (* Debian, Ubuntu, Arch *)
+  paths[2] := "/etc/pki/tls/certs/ca-bundle.crt";         (* Fedora, Red Hat *)
+  paths[3] := "/etc/ssl/ca-bundle.pem"                    (* SUSE *)
+END Get;
+END TLS.Internal.Places.

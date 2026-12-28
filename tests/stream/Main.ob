@@ -1,0 +1,673 @@
+MODULE Main;
+(* TLS.Stream over real sockets of this machine. The server is Peer and runs in the same program, so that each test decides
+   what has arrived when the client looks. *)
+IMPORT Bytes, Crypto.Ed25519, Stream := TLS.Stream, Session := TLS.Session, Certificates := TLS.Certificates, Roots := TLS.Internal.Roots, Places := TLS.Internal.Places, Managed := Bytes.Managed, TCP := Net.TCP, IP := Net.IP,
+  NS := Net.Status, E := Host.Events, IO, IO.Console, IO.Files, Peer, Forge, Process, Text, Time;
+
+CONST Token = 7; Name = "www.example.org";
+
+VAR options: Stream.Options; p: Peer.Server; s: Stream.Stream; events: E.Handle; watched: BOOLEAN; server: TCP.Stream; rest: BYTES; wire: ARRAY 100000 OF BYTE; only: STRING;
+
+PROCEDURE Say(text: STRING); BEGIN ASSERT(Console.PrintLine(text) = IO.Ok) END Say;
+
+(* Without an argument every part runs, else the one that it names. *)
+PROCEDURE Wanted(part: STRING): BOOLEAN;
+BEGIN
+  IF (only = "") OR (only = part) THEN Say(part) END;
+  RETURN (only = "") OR (only = part)
+END Wanted;
+
+PROCEDURE Close;
+VAR ignored: INTEGER;
+BEGIN
+  IF watched THEN ignored := E.Close(events); watched := FALSE END;
+  ignored := Stream.Close(s); ignored := TCP.Close(server)
+END Close;
+
+(* Wait for something without the stream: TRUE if an event came within millis. *)
+PROCEDURE Event(millis: INTEGER): BOOLEAN;
+VAR code, key, flags: INTEGER;
+BEGIN
+  code := NS.FromHost(E.Wait(events, millis, key, flags)); ASSERT((code = IO.Ok) OR (code = IO.WouldBlock)); ASSERT((code # IO.Ok) OR (key = Token));
+  RETURN code = IO.Ok
+END Event;
+
+PROCEDURE Pause(millis: INTEGER);
+VAR none: E.Handle; key, flags, ignored: INTEGER;
+BEGIN ASSERT(NS.FromHost(E.Create(none)) = IO.Ok); ignored := E.Wait(none, millis, key, flags); ignored := E.Close(none) END Pause;
+
+PROCEDURE Listen(VAR listener: TCP.Listener): INTEGER;
+VAR end: IP.Endpoint; port: INTEGER;
+BEGIN
+  ASSERT(IP.ParseEndpoint("127.0.0.1:0", end)); ASSERT((TCP.Listen(listener, end, 4) = IO.Ok) & (TCP.Port(listener, port) = IO.Ok));
+  RETURN port
+END Listen;
+
+PROCEDURE Accept(VAR listener: TCP.Listener);
+VAR code, tries: INTEGER;
+BEGIN
+  tries := 0; REPEAT code := TCP.Accept(listener, server); IF code = IO.WouldBlock THEN Pause(5) END; INC(tries) UNTIL (code # IO.WouldBlock) OR (tries = 2000);
+  ASSERT(code = IO.Ok)
+END Accept;
+
+PROCEDURE Due(millis: INTEGER; VAR due: Time.Instant);
+VAR clock: Time.Clock; now: Time.Instant; delay: Time.Duration;
+BEGIN Time.Now(clock, now); ASSERT(Time.Milliseconds(millis, delay)); ASSERT(Time.Deadline(now, delay, due)) END Due;
+
+(* A new connection without protection, from s to server. *)
+PROCEDURE New;
+VAR listener: TCP.Listener; port, ignored: INTEGER; due: Time.Instant; report: Stream.Report;
+BEGIN
+  Close; Peer.Defaults(p); rest := Peer.Zeros(0); port := Listen(listener); Due(20000, due);
+  ASSERT(Stream.ConnectPlain(s, "127.0.0.1", port, due, report) = IO.Ok); Accept(listener); ignored := TCP.CloseListener(listener);
+  ASSERT(NS.FromHost(E.Create(events)) = IO.Ok); watched := TRUE
+END New;
+
+(* The server sends these bytes at once. *)
+PROCEDURE Send(data: BYTES);
+VAR all: Bytes.Range; n, at, code: INTEGER;
+BEGIN
+  all.count := LEN(data); ASSERT(Managed.CopyFrom(data, all, wire, 0)); at := 0;
+  WHILE at < LEN(data) DO code := TCP.WriteSome(server, wire, at, LEN(data) - at, n); INC(at, n); ASSERT((code = IO.Ok) OR (code = IO.WouldBlock)) END
+END Send;
+
+(* What has come to the server, which may be less than the client has sent: the system takes its time. FALSE at the end. *)
+PROCEDURE Hear(VAR data: BYTES): BOOLEAN;
+VAR n, code: INTEGER; part: BYTES;
+BEGIN
+  REPEAT
+    code := TCP.ReadSome(server, wire, 0, 16384, n); IF n > 0 THEN ASSERT(Managed.Freeze(wire, n, part) = Managed.Ok); data := data + part END
+  UNTIL n = 0;
+  RETURN code = IO.WouldBlock
+END Hear;
+
+(* One look of the server, which takes every whole record. Records of the client come one by one, so a test calls this until the server knows
+   what it must know, and never waits for a time instead. looks counts those that found nothing: only a test that hangs comes to the limit, after 10 seconds at least, and says what it waited for. *)
+PROCEDURE Attend(what: STRING; VAR looks: INTEGER);
+VAR had, at, size: INTEGER; whole: BOOLEAN;
+BEGIN
+  had := LEN(rest); ASSERT(Hear(rest)); IF LEN(rest) = had THEN INC(looks); IF looks = 2000 THEN Say("never came to the server: " + what) END; ASSERT(looks < 2000); Pause(5) END; at := 0;
+  REPEAT
+    whole := FALSE; IF at + 5 <= LEN(rest) THEN size := 5 + 256*rest[at + 3] + rest[at + 4]; whole := at + size <= LEN(rest) END;
+    IF whole THEN Peer.Take(p, Peer.Part(rest, at, size)); INC(at, size) END
+  UNTIL ~whole;
+  IF at > 0 THEN rest := Peer.Part(rest, at, LEN(rest) - at) END
+END Attend;
+
+(* The server hears the client until it has greeted so often. *)
+PROCEDURE Greeting(count: INTEGER);
+VAR looks: INTEGER;
+BEGIN looks := 0; WHILE p.hellos < count DO Attend("a greeting", looks) END END Greeting;
+
+(* All that comes to the server until the client has ended the connection. *)
+PROCEDURE Last(VAR data: BYTES);
+VAR looks: INTEGER;
+BEGIN looks := 0; WHILE Hear(data) DO INC(looks); ASSERT(looks < 2000); Pause(5) END END Last;
+
+(* Something has come to the client and lies in the socket. No loop watches the stream. *)
+PROCEDURE Arrived;
+BEGIN ASSERT(Stream.Watch(events, s, Stream.Readable, Token) = IO.Ok); ASSERT(Event(5000)); ASSERT(Stream.Unwatch(events, s) = IO.Ok) END Arrived;
+
+(* Read once there is something. A long record comes in pieces, and each makes an event. *)
+PROCEDURE Taste(VAR data: ARRAY OF BYTE; count: INTEGER; VAR n: INTEGER): INTEGER;
+VAR code, tries: INTEGER;
+BEGIN
+  tries := 0; REPEAT ASSERT(Event(3000)); INC(tries); ASSERT(tries <= 10); code := Stream.ReadSome(s, data, 0, count, n) UNTIL code # IO.WouldBlock;
+  RETURN code
+END Taste;
+
+(* Wait as every loop with a time limit does. Once the time is over, Await must say so, whatever there is to read: then such a loop takes no
+   further step. That holds on any computer, however slow. *)
+PROCEDURE Look(due: Time.Instant): INTEGER;
+VAR clock: Time.Clock; now: Time.Instant; over: BOOLEAN; code: INTEGER;
+BEGIN
+  Time.Now(clock, now); over := Time.Expired(now, due); code := Stream.Await(events, s, Stream.Readable, Token, due); ASSERT(~over OR (code = Stream.TimedOut));
+  RETURN code
+END Look;
+
+PROCEDURE Make(letters: STRING): BYTES;
+VAR all: BYTES; i: INTEGER;
+BEGIN FOR i := 0 TO LEN(letters) - 1 DO all := all + Peer.Make(p, letters[i]) END; RETURN all END Make;
+
+(* Finish until it is done, and check how. *)
+PROCEDURE Settle(want: INTEGER);
+VAR code: INTEGER; due: Time.Instant;
+BEGIN
+  Due(20000, due); code := Stream.Finish(s);
+  WHILE code = IO.WouldBlock DO ASSERT(Stream.Await(events, s, Stream.Readable, Token, due) = IO.Ok); (* settle *) code := Stream.Finish(s) END;
+  IF code # want THEN Say(Text.FromInt(code) + (" and not " + (Text.FromInt(want) + (": " + Stream.Explain(s))))) END;
+  ASSERT(code = want)
+END Settle;
+
+(* Go through the handshake with a loop of our own. *)
+PROCEDURE Shake(letters: STRING);
+VAR code: INTEGER;
+BEGIN
+  ASSERT(Stream.Secure(s, Name, options, 0) = IO.Ok); ASSERT(~Stream.IsProtected(s)); Greeting(1); Send(Make(letters));
+  code := Stream.Watch(events, s, Stream.Readable, Token); ASSERT((code = IO.Ok) OR (code = Stream.DataWaiting));
+  Settle(IO.Ok); ASSERT(Stream.IsProtected(s) & (Stream.Reason(s) = Session.Ok))
+END Shake;
+
+(* Read count bytes in pieces of 100, with a wait in a loop of our own before each, and never a Modify: nothing may hang. Every
+   event but a few brings something. *)
+PROCEDURE Sip(count: INTEGER);
+VAR data: ARRAY 100 OF BYTE; code, n, got, idle: INTEGER;
+BEGIN
+  got := 0; idle := 0;
+  WHILE got < count DO
+    ASSERT(Event(3000)); (* sip *)
+    code := Stream.ReadSome(s, data, 0, 100, n); ASSERT((code = IO.Ok) OR (code = IO.WouldBlock)); INC(got, n); IF n = 0 THEN INC(idle) END
+  END;
+  ASSERT(got = count); ASSERT(idle <= 3 + count DIV 1000)
+END Sip;
+
+PROCEDURE Unprotected;
+VAR data: ARRAY 100 OF BYTE; n: INTEGER; heard: BYTES; secret: ARRAY 32 OF BYTE; certificate: Certificates.Certificate; other: TCP.Stream; ignored: BOOLEAN;
+BEGIN
+  New; ASSERT((Stream.Finish(s) = IO.Ok) & ~Stream.IsProtected(s) & (Stream.Reason(s) = Session.Ok) & (Stream.Protocol(s) = "") & ~Stream.Export(s, "x", secret) & ~Stream.Peer(s, certificate));
+  ASSERT((Stream.ReadSome(s, data, 0, 100, n) = IO.WouldBlock) & (Stream.ReadSome(s, data, 0, 101, n) = IO.InvalidRange) & (Stream.WriteSome(s, data, 99, 2, n) = IO.InvalidRange));
+  ASSERT(Stream.Watch(events, s, Stream.Readable, Token) = IO.Ok); ASSERT(~Event(20)); Send(Text.Encode("hello")); ASSERT(Event(5000));
+  ASSERT((Stream.Modify(events, s, Stream.Both, Token) = IO.Ok) & Event(5000) & (Stream.Modify(events, s, 0, Token) = IO.InvalidRange) & (Stream.Modify(events, s, 4, Token) = IO.InvalidRange));
+  ASSERT((Stream.ReadSome(s, data, 0, 100, n) = IO.Ok) & (n = 5) & (data[4] = ORD("o"))); ASSERT((Stream.WriteSome(s, data, 0, 5, n) = IO.Ok) & (n = 5) & ~Stream.Unsent(s));
+  ASSERT(Stream.ShutdownWrite(s) = IO.Ok); Last(heard); ASSERT(heard = Text.Encode("hello")); n := TCP.Close(server);
+  ASSERT((Stream.Modify(events, s, Stream.Readable, Token) = IO.Ok) & Event(5000)); ASSERT((Stream.ReadSome(s, data, 0, 100, n) = IO.End) & (Stream.Unwatch(events, s) = IO.Ok));
+  ASSERT(Stream.Plain(s, other) = IO.Busy)
+END Unprotected;
+
+PROCEDURE Protected;
+VAR data: ARRAY 100 OF BYTE; n, code, looks: INTEGER; due: Time.Instant; secret: ARRAY 32 OF BYTE; certificate: Certificates.Certificate;
+BEGIN
+  New; Shake("HS(ECVF)"); ASSERT(Stream.Secure(s, Name, options, 0) = IO.Busy);
+  ASSERT(Stream.Export(s, "EXPORTER-test", secret) & Stream.Peer(s, certificate) & (Stream.Trust(s) = Certificates.Ok));
+  (* The answer to a key update leaves with the next read. *)
+  Send(Make("TWD")); Sip(4); ASSERT((Stream.WriteSome(s, data, 0, 100, n) = IO.Ok) & (n = 100)); ASSERT(Stream.ShutdownWrite(s) = IO.Ok); ASSERT(~Stream.Unsent(s));
+  looks := 0; WHILE ~p.closed DO Attend("the end", looks) END; ASSERT((LEN(p.said) = 100) & p.finished & (p.updates = 1)); ASSERT(BYTES(secret) = Peer.Export(p, "EXPORTER-test", 32));
+  ASSERT((Stream.WriteSome(s, data, 0, 1, n) = IO.Closed) & (n = 0) & (Stream.ShutdownWrite(s) = IO.Ok));
+  Send(Make("DN")); Sip(4); Due(5000, due); ASSERT(Stream.Await(events, s, Stream.Readable, Token, due) = IO.Ok); ASSERT((Stream.ReadSome(s, data, 0, 100, n) = IO.End) & (n = 0));
+  (* The end came without the end of the socket: nothing to wait for, all the same. *)
+  code := Stream.Modify(events, s, Stream.Readable, Token); ASSERT(code = Stream.DataWaiting);
+
+  New; Shake("HECVF"); Send(Make("D")); code := TCP.Close(server); Sip(4);
+  Due(5000, due); ASSERT(Stream.Await(events, s, Stream.Readable, Token, due) = IO.Ok); ASSERT(Stream.ReadSome(s, data, 0, 100, n) = IO.Truncated); ASSERT(Stream.ReadSome(s, data, 0, 100, n) = IO.Truncated);
+  New; ASSERT(Stream.Secure(s, Name, options, 0) = IO.Ok); Greeting(1); Send(Make("HE")); code := TCP.Close(server); ASSERT(Stream.Watch(events, s, Stream.Both, Token) = IO.Ok); Settle(IO.Truncated);
+  New; ASSERT(Stream.Secure(s, "www.example.com", options, 0) = IO.Ok); Greeting(1); Send(Make("HEC")); ASSERT(Stream.Watch(events, s, Stream.Both, Token) = IO.Ok); Settle(Stream.NotSecure);
+  ASSERT((Stream.Reason(s) = Session.NotTrusted) & (Stream.Trust(s) = Certificates.WrongHost) & (Stream.WriteSome(s, data, 0, 4, n) = Stream.NotSecure) & (Stream.ReadSome(s, data, 0, 4, n) = Stream.NotSecure));
+  ASSERT((Stream.ShutdownWrite(s) = Stream.NotSecure) & ~Stream.IsProtected(s)); looks := 0; WHILE p.alert = Peer.None DO Attend("an alert", looks) END; ASSERT(p.alert = 42)
+END Protected;
+
+(* What is decrypted already never makes a loop wait for the socket. *)
+PROCEDURE Small;
+VAR data: ARRAY 100 OF BYTE; code, n: INTEGER;
+BEGIN
+  New; Shake("HECVF"); p.data := Peer.Zeros(16384); Send(Make("D")); Sip(16384); ASSERT(~Event(30));
+  New; p.data := Peer.Zeros(16384); Shake("HS(ECVF)D"); Sip(16384); ASSERT(~Event(30));
+  New; Shake("HS(ECVF)DDTD"); Sip(12);
+  New; p.data := Peer.Zeros(5000); Shake("HECVFDDDDDDDD"); Sip(40000);
+  code := Stream.Modify(events, s, Stream.Readable, Token); ASSERT(code = IO.Ok); ASSERT(~Event(30));
+  (* Modify says it as well. *)
+  p.data := Peer.Zeros(200); Send(Make("D")); ASSERT(Event(5000)); ASSERT((Stream.ReadSome(s, data, 0, 100, n) = IO.Ok) & (n = 100));
+  ASSERT(Stream.Modify(events, s, Stream.Readable, Token) = Stream.DataWaiting); ASSERT((Stream.ReadSome(s, data, 0, 100, n) = IO.Ok) & (n = 100))
+END Small;
+
+(* A loop that looks at the flags, and that wants to write as well. *)
+PROCEDURE Flags;
+VAR data: ARRAY 100 OF BYTE; code, key, flags, n, got, put, turns, looks: INTEGER;
+BEGIN
+  New; p.data := Peer.Zeros(16384); Shake("HECVFD"); got := 0; put := 0; turns := 0;
+  code := Stream.Modify(events, s, Stream.Both, Token); ASSERT((code = IO.Ok) OR (code = Stream.DataWaiting));
+  WHILE (got < 16384) OR (put < 5000) DO
+    ASSERT(NS.FromHost(E.Wait(events, 3000, key, flags)) = IO.Ok); INC(turns);
+    IF (flags DIV 2 MOD 2 = 1) & (put < 5000) THEN
+      code := Stream.WriteSome(s, data, 0, 100, n); ASSERT((code = IO.Ok) OR (code = IO.WouldBlock)); INC(put, n);
+      IF put = 5000 THEN code := Stream.Modify(events, s, Stream.Readable, Token); ASSERT((code = IO.Ok) OR (code = Stream.DataWaiting)) END
+    ELSE code := Stream.ReadSome(s, data, 0, 100, n); ASSERT((code = IO.Ok) OR (code = IO.WouldBlock)); INC(got, n) END
+  END;
+  ASSERT((got = 16384) & (put = 5000) & (turns <= 164 + 50 + 5)); ASSERT(~Event(20)); looks := 0; WHILE LEN(p.said) < put DO Attend("all that was written", looks) END; ASSERT(LEN(p.said) = put)
+END Flags;
+
+(* Write until nothing more goes and no event comes, and add what was taken to all. A system lets its buffers grow for a while, also when
+   nobody reads: Linux does it, and then a socket that was full can be written to again. *)
+PROCEDURE Fill(VAR all: INTEGER);
+VAR data: ARRAY 16384 OF BYTE; code, n, rounds: INTEGER;
+BEGIN
+  rounds := 0;
+  REPEAT
+    INC(rounds); ASSERT(rounds <= 1000);      (* an event each time, and never more room *)
+    REPEAT code := Stream.WriteSome(s, data, 0, 16384, n); INC(all, n) UNTIL code # IO.Ok;
+    ASSERT(code = IO.WouldBlock)
+  UNTIL ~Event(300)
+END Fill;
+
+(* The way to the server is full, and data is left unread: no event comes. An event without room would come again and again, and Fill would stop at its limit.
+   Read until WouldBlock, and all is well. *)
+PROCEDURE Gap;
+VAR data: ARRAY 16384 OF BYTE; code, n, got, all: INTEGER; heard: BYTES;
+BEGIN
+  New; p.data := Peer.Zeros(16384); Shake("HECVF");
+  all := 0; Fill(all);
+  Send(Make("D")); ASSERT((Taste(data, 100, got) = IO.Ok) & (got = 100)); Fill(all);
+  REPEAT code := Stream.ReadSome(s, data, 0, 100, n); INC(got, n) UNTIL code # IO.Ok;
+  ASSERT((code = IO.WouldBlock) & (got = 16384));
+  Send(Make("D")); ASSERT((Taste(data, 16384, n) = IO.Ok) & (n = 16384));
+  (* The server has its answer and reads again. *)
+  ASSERT(Hear(heard)); ASSERT(Event(3000))
+END Gap;
+
+(* The stream belongs to one loop, and leaves it by itself when it is closed. *)
+PROCEDURE Loops;
+VAR other: E.Handle; code, key, flags: INTEGER;
+BEGIN
+  New; Shake("HECVF"); ASSERT(NS.FromHost(E.Create(other)) = IO.Ok); ASSERT(Stream.Watch(other, s, Stream.Readable, Token) = IO.Busy); ASSERT(Stream.Watch(events, s, Stream.Readable, Token) = IO.Busy);
+  ASSERT(Stream.Unwatch(events, s) = IO.Ok); ASSERT(Stream.Watch(other, s, Stream.Readable, Token) = IO.Ok);
+  (* The data is there before the next loop begins to watch. *)
+  Send(Make("TD")); ASSERT((NS.FromHost(E.Wait(other, 5000, key, flags)) = IO.Ok) & (key = Token)); code := E.Close(other);
+  ASSERT(Stream.Watch(events, s, Stream.Readable, Token) = IO.Ok); Sip(4);
+  (* Watched before the protection begins: what is registered follows. *)
+  New; ASSERT(Stream.Watch(events, s, Stream.Writable, Token) = IO.Ok); ASSERT(Event(3000)); ASSERT(Stream.Secure(s, Name, options, 0) = IO.Ok); ASSERT(~Event(50));
+  (* What is left to do makes an event, without a Modify in between. All after the hello is one record, so that at last nothing is left but
+     messages that are decrypted already: nothing in the socket, and nothing from it either. *)
+  Greeting(1); Send(Make("HS(ECVF)"));
+  REPEAT ASSERT(Event(3000)); code := Stream.Finish(s) UNTIL code # IO.WouldBlock;
+  ASSERT(code = IO.Ok); ASSERT(Event(3000))
+END Loops;
+
+(* The server takes its time, and the caller only wants to write. *)
+PROCEDURE Slow;
+VAR data: ARRAY 100 OF BYTE; n, code, tries: INTEGER;
+BEGIN
+  New; ASSERT(Stream.Secure(s, Name, options, 0) = IO.Ok); ASSERT((Stream.WriteSome(s, data, 0, 100, n) = IO.WouldBlock) & (n = 0));
+  ASSERT(Stream.Watch(events, s, Stream.Writable, Token) = IO.Ok); ASSERT(~Event(100)); Greeting(1);
+  Send(Make("HS")); ASSERT(Event(5000)); ASSERT(Stream.WriteSome(s, data, 0, 100, n) = IO.WouldBlock);
+  (* An event for each piece of work, and then none until more comes. *)
+  tries := 0; WHILE Event(100) DO ASSERT(Stream.WriteSome(s, data, 0, 100, n) = IO.WouldBlock); INC(tries); ASSERT(tries < 5) END;
+  Send(Make("(ECVF)")); tries := 0;
+  REPEAT ASSERT(Event(5000)); code := Stream.WriteSome(s, data, 0, 100, n); INC(tries) UNTIL code # IO.WouldBlock;
+  ASSERT((code = IO.Ok) & (n = 100) & (tries >= 3) & (tries < 10) & Stream.IsProtected(s));
+  ASSERT(Event(5000))
+END Slow;
+
+(* The server reads nothing for a while. When the system finds more room after all, which it may at any time, the test begins that step again.
+   Nothing is left unread here: that no event comes without room when something is, Gap shows. *)
+PROCEDURE Full;
+VAR data: ARRAY 16384 OF BYTE; n, all, code, tries, rounds: INTEGER; due: Time.Instant; quiet: BOOLEAN;
+BEGIN
+  tries := 0;
+  REPEAT
+    INC(tries); ASSERT(tries <= 10); New; Shake("HECVF"); all := 0; rounds := 0;
+    REPEAT
+      INC(rounds); ASSERT(rounds <= 20); Fill(all);
+      (* To read, the stream still wants to write first. *)
+      ASSERT(Stream.Modify(events, s, Stream.Readable, Token) = IO.Ok); quiet := ~Event(50);
+      IF quiet THEN Due(300, due); code := Stream.Await(events, s, Stream.Writable, Token, due); ASSERT((code = IO.Ok) OR (code = Stream.TimedOut)); quiet := code = Stream.TimedOut END
+    UNTIL quiet;
+    REPEAT code := Stream.WriteSome(s, data, 0, 16384, n); INC(all, n) UNTIL code # IO.Ok;
+    ASSERT(code = IO.WouldBlock); ASSERT(Stream.Unsent(s) & (all > 16384));
+    (* Ok only if everything went out. *)
+    code := Stream.ShutdownWrite(s); ASSERT((code = IO.WouldBlock) = Stream.Unsent(s)); ASSERT((code = IO.WouldBlock) OR (code = IO.Ok))
+  UNTIL code = IO.WouldBlock;
+  REPEAT
+    ASSERT(Hear(rest)); code := Stream.ShutdownWrite(s); Pause(2);
+    IF code = IO.WouldBlock THEN Due(20000, due); ASSERT(Hear(rest)); ASSERT(Stream.Await(events, s, Stream.Readable, Token, due) = IO.Ok) END
+  UNTIL code # IO.WouldBlock;
+  ASSERT((code = IO.Ok) & ~Stream.Unsent(s)); tries := 0; WHILE ~p.closed DO Attend("the end", tries) END;
+  ASSERT((LEN(p.said) = all) & (LEN(rest) = 0))
+END Full;
+
+(* STARTTLS and what can go wrong with it. *)
+PROCEDURE Upgrades;
+VAR data: ARRAY 100 OF BYTE; n, code: INTEGER; heard: BYTES; bad: Stream.Options;
+BEGIN
+  New; Send(Text.Encode("220 go")); Arrived; ASSERT((Stream.ReadSome(s, data, 0, 100, n) = IO.Ok) & (n = 6)); Shake("HS(ECVF)D"); Sip(4);
+  (* Bytes behind the permission: read already, or still in the socket. *)
+  New; ASSERT(Stream.Secure(s, Name, options, 5) = Stream.UnreadData); ASSERT((Stream.WriteSome(s, data, 0, 4, n) = Stream.UnreadData) & (Stream.ReadSome(s, data, 0, 4, n) = Stream.UnreadData));
+  ASSERT((Stream.Secure(s, Name, options, 0) = Stream.UnreadData) & (Stream.Watch(events, s, Stream.Both, Token) = Stream.UnreadData) & (Stream.Finish(s) = Stream.UnreadData));
+  Last(heard); ASSERT(LEN(heard) = 0); ASSERT(Stream.Close(s) = IO.Ok);
+  New; Send(Text.Encode("250 all is well")); Arrived; ASSERT(Stream.Secure(s, Name, options, 0) = IO.Ok); ASSERT(Stream.Watch(events, s, Stream.Both, Token) = IO.Ok); Settle(Stream.NotSecure); ASSERT(Stream.Reason(s) = Session.NotTLS);
+  (* A mistake in the call does not let anything out in the clear. *)
+  New; ASSERT((Stream.Secure(s, "a b", options, 0) = Stream.NotSecure) & (Stream.Reason(s) = Session.InvalidHost)); ASSERT((Stream.WriteSome(s, data, 0, 4, n) = Stream.NotSecure) & (n = 0));
+  Last(heard); ASSERT(LEN(heard) = 0);
+  New; bad := options; bad.protocols := ","; ASSERT((Stream.Secure(s, Name, bad, 0) = Stream.NotSecure) & (Stream.Reason(s) = Session.InvalidProtocols) & (Stream.Explain(s) # ""));
+  code := Stream.Close(s)
+END Upgrades;
+
+(* Numbers are never given twice, so an old copy never reaches a new connection. *)
+PROCEDURE Copies;
+VAR none, old, copy: Stream.Stream; data: ARRAY 100 OF BYTE; n, i: INTEGER; heard: BYTES;
+
+  PROCEDURE Gone(x: Stream.Stream): BOOLEAN;
+  VAR s: Stream.Stream; data: ARRAY 10 OF BYTE; n: INTEGER; o: Stream.Options;
+  BEGIN
+    s := x; ASSERT((Stream.WriteSome(s, data, 0, 10, n) = Stream.NotConnected) & (n = 0)); ASSERT((Stream.ReadSome(s, data, 0, 10, n) = Stream.NotConnected) & (Stream.Finish(s) = Stream.NotConnected));
+    ASSERT((Stream.ShutdownWrite(s) = Stream.NotConnected) & (Stream.Secure(s, Name, o, 0) = Stream.NotConnected) & (Stream.Watch(events, s, 1, 1) = Stream.NotConnected) & (Stream.Unwatch(events, s) = Stream.NotConnected));
+    ASSERT(~Stream.Unsent(s) & ~Stream.IsProtected(s) & (Stream.Protocol(s) = "") & (Stream.Explain(s) # "") & (Stream.Close(s) = Stream.NotConnected));
+    RETURN TRUE
+  END Gone;
+BEGIN
+  New; ASSERT(Gone(none)); old := s;
+  FOR i := 1 TO 3 DO New; ASSERT(Gone(old)) END;
+  copy := s; ASSERT((Stream.WriteSome(copy, data, 0, 10, n) = IO.Ok) & (Stream.WriteSome(s, data, 0, 10, n) = IO.Ok));
+  ASSERT(Stream.Close(copy) = IO.Ok); ASSERT(Gone(s) & Gone(copy)); Last(heard); ASSERT(LEN(heard) = 20)
+END Copies;
+
+PROCEDURE Times;
+VAR listener: TCP.Listener; port, code: INTEGER; clock: Time.Clock; due, start: Time.Instant; passed: Time.Duration; report: Stream.Report; data: ARRAY 10 OF BYTE; n: INTEGER;
+BEGIN
+  (* The system takes the connection, but nobody answers. *)
+  Close; port := Listen(listener); Time.Now(clock, start); Due(400, due); code := Stream.Connect(s, "127.0.0.1", port, options, due, report);
+  ASSERT((code = Stream.TimedOut) & (report.status = code) & (report.text # "")); ASSERT(Time.Since(clock, start, passed)); ASSERT((Time.InMilliseconds(passed) >= 399) & (Time.InMilliseconds(passed) < 10000));
+  ASSERT(Stream.WriteSome(s, data, 0, 10, n) = Stream.NotConnected); ASSERT(Stream.Connect(s, "127.0.0.1", port, options, start, report) = Stream.TimedOut);
+  Due(5000, due); ASSERT(Stream.Connect(s, "127.0.0.1", 0, options, due, report) = IO.InvalidRange); code := TCP.CloseListener(listener);
+  ASSERT(Stream.Connect(s, "127.0.0.1", port, options, due, report) = Stream.NotConnected); ASSERT(report.text # "");
+  (* A stream that always has something does not get around due either. *)
+  New; Shake("HECVFD"); ASSERT((Taste(data, 1, n) = IO.Ok) & (n = 1)); ASSERT(Stream.Await(events, s, Stream.Readable, Token, start) = Stream.TimedOut);
+  Due(5000, due); ASSERT(Stream.Await(events, s, Stream.Readable, Token, due) = IO.Ok)
+END Times;
+
+PROCEDURE Written(path, text: STRING);
+VAR report: Files.Report;
+BEGIN ASSERT(Files.WriteText(path, text, report) = IO.Ok) END Written;
+
+(* Protect with the roots of these files, and wait for the end that must come. *)
+PROCEDURE Refuses(files: Places.Paths; reason: INTEGER);
+VAR o: Stream.Options;
+BEGIN
+  Places.LookIn(files); New;
+  IF Stream.Secure(s, Name, o, 0) = IO.Ok THEN
+    Greeting(1); Send(Make("HEC")); ASSERT(Stream.Watch(events, s, Stream.Both, Token) = IO.Ok); Settle(Stream.NotSecure)
+  END;
+  ASSERT(Stream.Reason(s) = reason)
+END Refuses;
+
+(* The files of the system. *)
+PROCEDURE Trusted;
+VAR list, one, none: Certificates.List; paths, bad: Places.Paths; root: Forge.Spec; report: Roots.Report; empty: Stream.Options; good, text: STRING; i, errorAt: INTEGER;
+
+  (* The file is there but cannot be used, though a good one comes after it. *)
+  PROCEDURE Unusable(path, why: STRING);
+  BEGIN
+    paths[0] := "missing.pem"; paths[1] := path; paths[2] := "two.pem"; list := one;
+    ASSERT(Roots.From(paths, list, report) = Session.BadRoots);
+    IF ~Text.Contains(report.text, why) THEN ASSERT(Console.PrintLine(path + ": " + report.text) = IO.Ok) END;
+    ASSERT((report.file = path) & Text.Contains(report.text, path + (" " + why)));
+    ASSERT(Certificates.Count(list) = 1)
+  END Unusable;
+
+  (* text as a file: so many certificates in it are good, and so many are left out. *)
+  PROCEDURE Bundle(text: STRING; count, leftOut: INTEGER);
+  BEGIN
+    Written("bundle.pem", text); paths[0] := "bundle.pem"; ASSERT(Roots.From(paths, list, report) = Session.Ok);
+    ASSERT(Certificates.Count(list) = count); ASSERT(report.leftOut = leftOut); ASSERT((report.text # "") = (leftOut > 0))
+  END Bundle;
+BEGIN
+  (* The real ones: what the system trusts does not know our root. *)
+  FOR i := 1 TO 2 DO
+    New; ASSERT(Stream.Secure(s, Name, empty, 0) = IO.Ok); Greeting(1); Send(Make("HEC")); ASSERT(Stream.Watch(events, s, Stream.Both, Token) = IO.Ok); Settle(Stream.NotSecure); ASSERT(Stream.Trust(s) = Certificates.UnknownIssuer)
+  END;
+  ASSERT(Stream.SystemRoots(list, report) = Session.Ok); ASSERT((Certificates.Count(list) > 50) & (report.file # ""));
+
+  Forge.Authority(root, "Root", 100, "Root", 100); good := Forge.PEM(Forge.Issue(root)); Written("one.pem", good); ASSERT(Certificates.LoadFile("one.pem", one, errorAt) = Certificates.Ok);
+  Forge.Authority(root, "Other", 101, "Other", 101); Written("two.pem", Forge.PEM(Forge.Issue(root)) + good);
+
+  (* Read once: a file that changes later changes nothing. *)
+  FOR i := 0 TO 3 DO paths[i] := "kept.pem" END; Places.LookIn(paths); Written("kept.pem", good); ASSERT(Stream.SystemRoots(list, report) = Session.Ok); ASSERT(Certificates.Count(list) = 1);
+  Written("kept.pem", good + good); ASSERT(Stream.SystemRoots(list, report) = Session.Ok); ASSERT(Certificates.Count(list) = 1); (* kept *)
+
+  (* None is there. *)
+  FOR i := 0 TO 3 DO paths[i] := "missing" + (Text.FromInt(i) + ".pem") END; list := one;
+  ASSERT(Roots.From(paths, list, report) = Session.NoRoots); ASSERT((Certificates.Count(list) = 1) & (report.file = "") & Text.Contains(report.text, "missing0.pem, missing1.pem, missing2.pem, missing3.pem"));
+  (* The first that is there. *)
+  paths[2] := "two.pem"; paths[3] := "one.pem"; ASSERT(Roots.From(paths, list, report) = Session.Ok); ASSERT((Certificates.Count(list) = 2) & (report.file = "two.pem") & (report.leftOut = 0) & (report.text = ""));
+
+  (* There, but of no use. A device such as this one has no end, and is not read. *)
+  Written("empty.pem", ""); Unusable("empty.pem", "holds no certificate."); Written("text.pem", "nothing"); Unusable("text.pem", "holds no certificate.");
+  Written("damaged.pem", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"); Unusable("damaged.pem", "holds no certificate that can be read, only 1 damaged.");
+  Unusable("/dev", "is a folder."); Unusable("/dev/zero", "cannot be read.");
+  ASSERT(Text.Repeat("x", Certificates.MaxFile + 1, text)); Written("long.pem", text); Unusable("long.pem", "has more than 16777216 bytes.");
+  (* The passwords, of macOS or of Linux: only root may read them. *)
+  paths[0] := "/etc/master.passwd"; paths[1] := "/etc/shadow"; paths[2] := "two.pem"; ASSERT((Roots.From(paths, list, report) = Session.BadRoots) & (report.file # "two.pem"));
+
+  (* One damaged certificate takes none of the others with it. *)
+  Bundle(good + good, 2, 0);
+  Bundle(good + ("-----BEGIN CERTIFICATE-----\nAA!A\n-----END CERTIFICATE-----\n" + good), 2, 1); ASSERT(report.text = "1 certificate in bundle.pem cannot be read and was left out.");
+  Bundle("-----BEGIN CERTIFICATE-----\nMAAA\n" + (good + "-----BEGIN CERTIFICATE-----\nMAAA\n-----END CERTIFICATE-----\n"), 1, 2); ASSERT(report.text = "2 certificates in bundle.pem cannot be read and were left out.");
+  Bundle("-----BEGIN CERTIFICATE----\nMAAA\n-----END CERTIFICATE-----\n" + (good + "-----BEGIN CERTIFICATE-----\nMAAA"), 1, 2);
+  text := good; FOR i := 1 TO 10 DO text := text + text END; Bundle(text, 1024, 0); Written("many.pem", text + good); Unusable("many.pem", "holds more than 1024 certificates.");
+
+  (* What a user reads. *)
+  bad[0] := "text.pem"; bad[1] := "one.pem"; bad[2] := "one.pem"; bad[3] := "one.pem"; Refuses(bad, Session.BadRoots);
+  ASSERT(Stream.Explain(s) = "The file of certificates that this system trusts cannot be used: text.pem holds no certificate. Repair it, or set options.roots."); list := one;
+  ASSERT((Stream.SystemRoots(list, report) = Session.BadRoots) & (report.file = "text.pem") & (Certificates.Count(list) = 1) & Text.EndsWith(report.text, "text.pem holds no certificate."));
+  FOR i := 0 TO 3 DO bad[i] := "missing.pem" END; Refuses(bad, Session.NoRoots); ASSERT(Text.Contains(Stream.Explain(s), "missing.pem") & Text.Contains(Stream.Explain(s), "ca-certificates"));
+  ASSERT((Stream.SystemRoots(list, report) = Session.NoRoots) & (report.file = "") & (Certificates.Count(list) = 1) & Text.EndsWith(report.text, "missing.pem."));
+  ASSERT(Text.Contains(Session.Describe(Session.NoRoots), "Load some into options.roots") & Text.Contains(Session.Describe(Session.BadRoots), "set options.roots"));
+  Forge.Authority(root, "Other", 101, "Other", 101); Written("other.pem", "-----BEGIN CERTIFICATE-----\nMAAA\n-----END CERTIFICATE-----\n" + Forge.PEM(Forge.Issue(root)));
+  bad[1] := "other.pem"; Refuses(bad, Session.NotTrusted); ASSERT(Stream.Trust(s) = Certificates.UnknownIssuer); ASSERT(Text.EndsWith(Stream.Explain(s), " 1 certificate in other.pem cannot be read and was left out."));
+  Places.LookIn(paths); list := none
+END Trusted;
+
+(* A server that is known by its key, over a real connection. Neither the authorities nor the names count, only the key. *)
+PROCEDURE Pinned;
+VAR private: Ed25519.PrivateKey; right, wrong: Ed25519.PublicKey; o: Stream.Options; leaf: Forge.Spec; errorAt, ignored, looks: INTEGER; secret: ARRAY 32 OF BYTE;
+
+  PROCEDURE Meets(key: Ed25519.PublicKey; want: INTEGER);
+  BEGIN
+    New; ASSERT(Stream.SecurePinned(s, key, Name, o, 0) = IO.Ok); Greeting(1); Forge.Leaf(leaf); leaf.issuer := "Nobody"; leaf.names := Forge.DNS("other.example"); p.chain := Peer.Entry(Forge.Issue(leaf));
+    Send(Make("HECVFD")); ASSERT(Stream.Watch(events, s, Stream.Readable, Token) = IO.Ok); Settle(want)
+  END Meets;
+BEGIN
+  Forge.KeyOf(1, private); ASSERT(Ed25519.PublicOf(private, right) = Ed25519.Ok); Forge.KeyOf(2, private); ASSERT(Ed25519.PublicOf(private, wrong) = Ed25519.Ok);
+  Stream.Defaults(o); ignored := Certificates.LoadFile("nowhere.pem", o.roots, errorAt);
+  Meets(right, IO.Ok); ASSERT(Stream.IsProtected(s) & Stream.Export(s, "EXPORTER-test", secret));
+  looks := 0; WHILE ~p.finished DO Attend("the finished message", looks) END; ASSERT(BYTES(secret) = Peer.Export(p, "EXPORTER-test", 32)); Sip(4);
+  Meets(wrong, Stream.NotSecure); ASSERT((Stream.Reason(s) = Session.WrongKey) & ~Stream.IsProtected(s) & ~Stream.Export(s, "EXPORTER-test", secret))
+END Pinned;
+
+(* Whom a program trusts that has authorities of its own, but does not look whether they could be loaded. *)
+PROCEDURE Own;
+VAR o, copy: Stream.Options; list: Certificates.List; root: Forge.Spec; good, path: STRING; errorAt, ignored, turn, way, code: INTEGER; der: BYTES; paths: Places.Paths; report: Roots.Report;
+
+  (* No connection and no byte for the server, with a reason that says why. *)
+  PROCEDURE Refused(options: Stream.Options; why: STRING);
+  VAR listener: TCP.Listener; port, code: INTEGER; due: Time.Instant; about: Stream.Report; heard: BYTES; asked: STRING;
+  BEGIN
+    New; ASSERT(Stream.Secure(s, Name, options, 0) = Stream.NotSecure); ASSERT((Stream.Reason(s) = Session.NoOwnRoots) & Text.Contains(Stream.Explain(s), why));
+    ASSERT(Stream.CheckRoots(options, asked) = Session.NoOwnRoots); ASSERT(asked = Stream.Explain(s));
+    Last(heard); ASSERT(LEN(heard) = 0);
+    Close; port := Listen(listener); Due(5000, due);
+    ASSERT(Stream.Connect(s, "127.0.0.1", port, options, due, about) = Stream.NotSecure);
+    ASSERT((about.status = Stream.NotSecure) & (about.reason = Session.NoOwnRoots) & Text.Contains(about.text, why) & Text.EndsWith(about.text, "The ones of the system are not used in their place."));
+    code := TCP.Accept(listener, server); ASSERT(code = IO.WouldBlock); ignored := TCP.CloseListener(listener)
+  END Refused;
+
+  (* The server with a certificate from our root. *)
+  PROCEDURE Meets(options: Stream.Options): INTEGER;
+  VAR code: INTEGER; due: Time.Instant; asked: STRING;
+  BEGIN
+    asked := "old"; ASSERT((Stream.CheckRoots(options, asked) = Session.Ok) & (asked = ""));
+    New; ASSERT(Stream.Secure(s, Name, options, 0) = IO.Ok); Greeting(1); Send(Make("HECVF")); code := Stream.Watch(events, s, Stream.Both, Token); Due(20000, due);
+    code := Stream.Finish(s); WHILE code = IO.WouldBlock DO ASSERT(Stream.Await(events, s, Stream.Readable, Token, due) = IO.Ok); code := Stream.Finish(s) END;
+    RETURN code
+  END Meets;
+BEGIN
+  Forge.Authority(root, "Root", 100, "Root", 100); root.from := Certificates.Now() - 86400; root.until := root.from + 172800; der := Forge.Issue(root); good := Forge.PEM(der);
+  Written("right.pem", good); Written("nothing.pem", ""); Written("half.pem", good + "-----BEGIN CERTIFICATE-----\nMAAA\n-----END CERTIFICATE-----\n");
+  FOR turn := 1 TO 3 DO
+    IF turn = 1 THEN path := "nowhere.pem" ELSIF turn = 2 THEN path := "nothing.pem" ELSE path := "half.pem" END;
+    FOR way := 1 TO 3 DO
+      Stream.Defaults(o); list := copy.roots;
+      IF way = 1 THEN ignored := Certificates.LoadFile(path, o.roots, errorAt)
+      ELSIF way = 2 THEN ignored := Certificates.LoadFile(path, list, errorAt); o.roots := list
+      ELSE ignored := Certificates.LoadFile(path, o.roots, errorAt); list := o.roots; Stream.Defaults(o); o.roots := list END;
+      ASSERT((ignored # Certificates.Ok) & (Certificates.Fault(o.roots) = ignored) & (Certificates.Count(o.roots) = 0)); Refused(o, path + (": " + Certificates.Describe(ignored)))
+    END
+  END;
+  Stream.Defaults(o); ignored := Certificates.Read(der + der, o.roots, errorAt); ASSERT(Certificates.Fault(o.roots) = Certificates.Ok); ASSERT(Certificates.Count(o.roots) = 2);
+  Stream.Defaults(o); ignored := Certificates.Add(Text.Encode("no certificate"), o.roots, errorAt); Refused(o, Certificates.Describe(Certificates.NoCertificate));
+  Stream.Defaults(o); ignored := Certificates.Read(Text.Encode("no certificate"), o.roots, errorAt); Refused(o, Certificates.Describe(Certificates.NoCertificate));
+  (* A setting is empty, so nothing is loaded. *)
+  Stream.Defaults(o); Certificates.OwnOnly(o.roots); Refused(o, "There is none of your own authorities to trust.");
+  (* What the system trusts was asked for and is not there. *)
+  FOR turn := 0 TO 3 DO paths[turn] := "nowhere.pem" END; Places.LookIn(paths); Stream.Defaults(o); ASSERT(Stream.SystemRoots(o.roots, report) = Session.NoRoots); Refused(o, report.text);
+  paths[1] := "nothing.pem"; Places.LookIn(paths); Stream.Defaults(o); ASSERT(Stream.SystemRoots(o.roots, report) = Session.BadRoots); Refused(o, report.text);
+
+  (* The right file: this authority counts, also when another file fails after it. *)
+  Stream.Defaults(o); ASSERT(Certificates.LoadFile("right.pem", o.roots, errorAt) = Certificates.Ok); ASSERT(Meets(o) = IO.Ok);
+  ASSERT(Certificates.LoadFile("half.pem", o.roots, errorAt) # Certificates.Ok); ASSERT((Certificates.Count(o.roots) = 1) & (Certificates.Fault(o.roots) # Certificates.Ok)); ASSERT(Meets(o) = IO.Ok);
+  (* And no other, though the system trusts it. *)
+  Forge.Authority(root, "Other", 101, "Other", 101); Written("other.pem", Forge.PEM(Forge.Issue(root))); FOR turn := 0 TO 3 DO paths[turn] := "right.pem" END; Places.LookIn(paths);
+  Stream.Defaults(o); ASSERT(Certificates.LoadFile("other.pem", o.roots, errorAt) = Certificates.Ok); ASSERT(Meets(o) = Stream.NotSecure); ASSERT(Stream.Trust(s) = Certificates.UnknownIssuer);
+  (* Both, in words, and what a list means that nobody has touched. *)
+  ASSERT(Stream.SystemRoots(o.roots, report) = Session.Ok); ASSERT(Meets(o) = IO.Ok); ASSERT(Certificates.LoadFile("other.pem", list, errorAt) = Certificates.Ok);
+  Stream.Defaults(o); ASSERT(Meets(o) = IO.Ok)
+END Own;
+
+(* A server whose certificates are dear to check, sixteen signatures, most of them on P-384, and in the worst order: after each of them the client can look at the clock. *)
+PROCEDURE Patient;
+CONST Signatures = 16;
+VAR leaf, middle: Forge.Spec; now, i, turns: INTEGER; all: BYTES; clock: Time.Clock; start, before, due: Time.Instant; passed: Time.Duration; total, longest, code: INTEGER;
+
+  PROCEDURE Millis(since: Time.Instant): INTEGER;
+  VAR passed: Time.Duration;
+  BEGIN ASSERT(Time.Since(clock, since, passed)); RETURN Time.InMilliseconds(passed) END Millis;
+
+  PROCEDURE Begin;
+  VAR code: INTEGER;
+  BEGIN
+    New; p.chain := all; ASSERT(Stream.Secure(s, Name, options, 0) = IO.Ok); Greeting(1); Send(Make("HECVF"));
+    code := Stream.Watch(events, s, Stream.Readable, Token); ASSERT((code = Stream.DataWaiting) OR (code = IO.Ok) & Event(5000))
+  END Begin;
+
+  (* Go on until due. After steps steps this waits until the time is over, so that it is, however fast the work goes: then there is no step more. *)
+  PROCEDURE Until(due: Time.Instant; steps: INTEGER): INTEGER;
+  VAR clock: Time.Clock; now: Time.Instant; code, done: INTEGER;
+  BEGIN
+    done := 0; code := IO.Ok;
+    WHILE code = IO.Ok DO
+      IF done = steps THEN REPEAT Pause(5); Time.Now(clock, now) UNTIL Time.Expired(now, due) END;
+      code := Look(due); IF code = IO.Ok THEN code := Stream.Finish(s); INC(done); IF code = IO.WouldBlock THEN code := IO.Ok ELSE ASSERT(FALSE) END END
+    END;
+    ASSERT(done <= steps);
+    RETURN code
+  END Until;
+BEGIN
+  now := Certificates.Now(); Forge.Leaf(leaf); leaf.from := now - 86400; leaf.until := now + 86400; leaf.issuer := "Middle"; leaf.signer := Forge.Slow + 1; all := Peer.Entry(Forge.Issue(leaf));
+  FOR i := 1 TO Signatures - 1 DO
+    Forge.Authority(middle, "Middle", Forge.Slow + 2, "Root", 100); middle.serial := i; middle.from := now - 86400; middle.until := now + 86400;
+    IF i = Signatures - 1 THEN middle.key := Forge.Slow + 1 END; all := all + Peer.Entry(Forge.Issue(middle))
+  END;
+  Begin; turns := 0; longest := 0; Due(200000, due); Time.Now(clock, start);
+  REPEAT
+    Time.Now(clock, before); code := Stream.Finish(s); INC(turns); IF Millis(before) > longest THEN longest := Millis(before) END;
+    IF code = IO.WouldBlock THEN ASSERT(Stream.Await(events, s, Stream.Readable, Token, due) = IO.Ok) END
+  UNTIL code # IO.WouldBlock;
+  total := Millis(start); IF code # IO.Ok THEN Say(Stream.Explain(s)) END; ASSERT(code = IO.Ok);
+  Say(Text.FromInt(total) + (" ms, of which the longest step " + (Text.FromInt(longest) + (" ms, " + (Text.FromInt(turns) + " steps")))));
+  (* The agreement, the signatures, the proof, and what is short: every turn did something. *)
+  ASSERT((turns > Signatures + 1) & (turns <= Signatures + 5));
+  ASSERT(~Event(30)); (* idle *)
+  (* One second for all of it, but the server lets so much of it pass that half of the work comes too late. Once the time is over the client must not take one step more. *)
+  Begin; Time.Now(clock, start); Due(1000, due); IF total < 2000 THEN Pause(1000 - total DIV 2) END; code := Until(due, turns DIV 2);
+  Say("one second: " + (Text.FromInt(Millis(start)) + (" ms, status " + Text.FromInt(code)))); ASSERT(code = Stream.TimedOut); ASSERT(~Stream.IsProtected(s));
+  (* The time is over in the middle. *)
+  Begin; Due(total DIV 4, due); ASSERT(Until(due, turns DIV 4) = Stream.TimedOut); ASSERT(~Stream.IsProtected(s))
+END Patient;
+
+(* A server that never stops sending: a long message in records of one byte before data can flow, and tickets after it. The time counts all the same. *)
+PROCEDURE Endless;
+VAR clock: Time.Clock; start, due: Time.Instant; passed: Time.Duration; code, i, n, turn, ms: INTEGER; data: ARRAY 100 OF BYTE;
+BEGIN
+  FOR turn := 0 TO 1 DO
+    New;
+    IF turn = 0 THEN
+      ASSERT(Stream.Secure(s, Name, options, 0) = IO.Ok); Greeting(1); Send(Make("HE")); p.kind := 22; p.raw := Forge.Byte(11) + Peer.N(60000, 3); Send(Make("Z")); p.raw := Forge.Byte(0); code := Stream.Watch(events, s, Stream.Readable, Token)
+    ELSE Shake("HECVF") END;
+    Time.Now(clock, start); Due(1000, due); code := IO.Ok; n := 0;
+    WHILE code = IO.Ok DO
+      (* More is there before each look, but never too much for one of the limits. *)
+      IF turn = 0 THEN IF n < 900 THEN Send(Make("Z")) END ELSE Send(Make("TD")) END; INC(n);
+      code := Look(due);
+      IF code = IO.Ok THEN
+        IF turn = 0 THEN code := Stream.Finish(s) ELSE code := Stream.ReadSome(s, data, 0, 100, i) END;
+        IF code = IO.WouldBlock THEN code := IO.Ok END
+      END
+    END;
+    ASSERT(Time.Since(clock, start, passed)); ms := Time.InMilliseconds(passed); Say(Text.FromInt(ms) + (" ms, " + (Text.FromInt(n) + " records")));
+    ASSERT((code = Stream.TimedOut) & (ms >= 1000))
+  END
+END Endless;
+
+(* Read an answer with the loop of examples/page, step for step, from a server that is always fifty records ahead: it sends before each look and stops only after 20 seconds, so that a
+   loop which does not look at the clock ends as well, but much too late. *)
+PROCEDURE Unbounded;
+CONST Stops = 20000;
+VAR clock: Time.Clock; start, due: Time.Instant; page: BYTES; code, ms: INTEGER;
+
+  PROCEDURE Since(): INTEGER;
+  VAR passed: Time.Duration;
+  BEGIN ASSERT(Time.Since(clock, start, passed)); RETURN Time.InMilliseconds(passed) END Since;
+
+  PROCEDURE Answer(MaxPage: INTEGER; VAR page: BYTES): INTEGER;
+  VAR data: ARRAY 4096 OF BYTE; part: BYTES; status, n: INTEGER;
+  BEGIN
+    status := IO.Ok; page := part;
+    WHILE (status = IO.Ok) & (LEN(page) <= MaxPage) DO
+      IF Since() < Stops THEN Send(Make("D")) END;
+      status := Stream.Await(events, s, Stream.Readable, Token, due); (* the loop looks *)
+      IF status = IO.Ok THEN
+        status := Stream.ReadSome(s, data, 0, LEN(data), n);
+        IF n > 0 THEN ASSERT(Managed.Freeze(data, n, part) = Managed.Ok); page := page + part END;
+        IF status = IO.WouldBlock THEN status := IO.Ok END
+      END
+    END;
+    RETURN status
+  END Answer;
+BEGIN
+  New; Shake("HECVF"); FOR ms := 1 TO 50 DO Send(Make("D")) END; ASSERT(Event(5000));
+  (* The time is over before the first step, and there is something to read all the same. *)
+  Time.Now(clock, start); Due(0, due); code := Answer(100000000, page); ASSERT((code = Stream.TimedOut) & (LEN(page) = 0)); (* over *)
+  Time.Now(clock, start); Due(1000, due); code := Answer(100000000, page); ms := Since();
+  Say(Text.FromInt(ms) + (" ms, " + (Text.FromInt(LEN(page)) + " bytes")));
+  ASSERT((ms >= 1000) & (ms < Stops)); (* in time *) ASSERT((code = Stream.TimedOut) & (LEN(page) > 0));
+  (* The memory. *)
+  Due(200000, due); code := Answer(10000, page); ASSERT((code = IO.Ok) & (LEN(page) > 10000) & (LEN(page) <= 10000 + 4096))
+END Unbounded;
+
+(* A server as there are many: when it hears that no more comes, it drops the connection, answered or not. *)
+PROCEDURE Impatient;
+VAR got: INTEGER;
+
+  (* Ask, let the server act, and give what reading ends with. *)
+  PROCEDURE Ask(endFirst: BOOLEAN; VAR got: INTEGER): INTEGER;
+  VAR data: ARRAY 100 OF BYTE; n, code, tries, looks: INTEGER; answered: BOOLEAN;
+  BEGIN
+    New; Shake("HS(ECVF)"); ASSERT((Stream.WriteSome(s, data, 0, 100, n) = IO.Ok) & (n = 100));
+    IF endFirst THEN ASSERT(Stream.ShutdownWrite(s) = IO.Ok) END;
+    got := 0; tries := 0; looks := 0; answered := FALSE; code := IO.WouldBlock;
+    WHILE (code = IO.Ok) OR (code = IO.WouldBlock) DO
+      IF ~p.closed THEN
+        Attend("the question or the end", looks);
+        (* If the end is under way as well, it may come a look later than the question. It drops the connection then, so it must not answer first. *)
+        IF p.closed THEN code := TCP.Close(server) ELSIF ~endFirst & ~answered & (LEN(p.said) = 100) THEN Send(Make("DDD")); answered := TRUE END
+      ELSE ASSERT(Event(5000)) (* the end is on its way *) END;
+      code := Stream.ReadSome(s, data, 0, 100, n); INC(got, n); INC(tries); ASSERT(tries < 2000);
+      (* The whole answer is here: now the end may be said. *)
+      IF got = 12 THEN code := Stream.ShutdownWrite(s); ASSERT(code = IO.Ok); code := IO.End END
+    END;
+    IF got = 12 THEN looks := 0; WHILE ~p.closed DO Attend("the end", looks) END; ASSERT(~Stream.Unsent(s)) END;
+    RETURN code
+  END Ask;
+BEGIN
+  ASSERT((Ask(FALSE, got) = IO.End) & (got = 12));
+  ASSERT((Ask(TRUE, got) = IO.Truncated) & (got = 0))
+END Impatient;
+
+PROCEDURE main(): INTEGER;
+VAR root: Forge.Spec; der: BYTES; errorAt: INTEGER; now: INTEGER;
+BEGIN
+  IF Process.Argument(0, only) # Process.Ok THEN only := "" END;
+  now := Certificates.Now(); Forge.Authority(root, "Root", 100, "Root", 100); root.from := now - 86400; root.until := now + 86400; ASSERT(Certificates.Read(Forge.Issue(root), options.roots, errorAt) = Certificates.Ok);
+  Peer.Begin(now - 86400, now + 86400);
+  IF Wanted("unprotected") THEN Unprotected END; IF Wanted("small") THEN Small END; IF Wanted("flags") THEN Flags END; IF Wanted("gap") THEN Gap END; IF Wanted("loops") THEN Loops END; IF Wanted("slow") THEN Slow END; IF Wanted("protected") THEN Protected END; IF Wanted("full") THEN Full END; IF Wanted("impatient") THEN Impatient END; IF Wanted("upgrades") THEN Upgrades END; IF Wanted("copies") THEN Copies END; IF Wanted("times") THEN Times END; IF Wanted("trusted") THEN Trusted END; IF Wanted("own") THEN Own END; IF Wanted("pinned") THEN Pinned END; IF Wanted("patient") THEN Patient END; IF Wanted("endless") THEN Endless END; IF Wanted("unbounded") THEN Unbounded END; Close;
+  RETURN 0
+END main;
+END Main.

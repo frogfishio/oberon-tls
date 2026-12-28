@@ -1,0 +1,30 @@
+MODULE Main;
+(* Every case of Cases must have its status, and say which certificate is wrong. *)
+IMPORT Cases, Forge, Certificates := TLS.Certificates, IO, IO.Console, Text;
+
+PROCEDURE main(): INTEGER;
+VAR c: Cases.Case; chain, roots: Certificates.List; options: Certificates.Options; report: Certificates.Report;
+    number, count, wrong, errorAt, status: INTEGER;
+BEGIN
+  count := 0; wrong := 0;
+  FOR number := 0 TO 299 DO
+    IF Cases.Get(number, c) THEN
+      INC(count);
+      ASSERT(Certificates.Read(c.chain, chain, errorAt) = Certificates.Ok); ASSERT(Certificates.Read(c.roots, roots, errorAt) = Certificates.Ok);
+      Certificates.Defaults(options); options.host := c.host; options.now := c.now; options.purpose := c.purpose;
+      status := Certificates.VerifyWith(chain, roots, options, report);
+      (* Whatever was tried on the way, the sentence is about the first certificate. *)
+      IF (status = Certificates.Ok) & ((number = 0) OR (number = 103) OR (number = 104)) THEN ASSERT(Text.StartsWith(Certificates.Explain(report), "The certificate of CN=Leaf is valid for ")) END;
+      IF (status # c.want) OR (report.status # status) OR (report.errorAt # c.errorAt) OR ((Certificates.Count(report.path) > 0) # (status = Certificates.Ok)) THEN
+        INC(wrong);
+        ASSERT(Console.PrintLine(Text.FromInt(number) + (" " + (c.name + (": " + (Text.FromInt(status) + ("/" + (Text.FromInt(report.errorAt)
+          + (" and not " + (Text.FromInt(c.want) + ("/" + (Text.FromInt(c.errorAt) + (". " + Certificates.Explain(report))))))))))))) = IO.Ok)
+      END
+    END
+  END;
+  ASSERT(Console.PrintLine(Text.FromInt(count) + (" cases, " + (Text.FromInt(wrong) + " wrong"))) = IO.Ok);
+  ASSERT(wrong = 0); ASSERT(count = 137);
+  Forge.Forget;
+  RETURN 0
+END main;
+END Main.

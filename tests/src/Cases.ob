@@ -1,0 +1,228 @@
+MODULE Cases;
+
+(* Chains, right and wrong, with the status that TLS.Certificates must give. tests/openssl asks OpenSSL about
+   each of them as well. *)
+IMPORT Forge, Certificates := TLS.Certificates;
+
+CONST
+  Now* = Forge.Start + 100*Forge.Day;
+  (* What OpenSSL says: the same, or something else on purpose. *)
+  Agrees* = 0; Accepts* = 1; Refuses* = 2;
+
+TYPE
+  Case* = RECORD
+    name*: STRING;
+    chain*, roots*: BYTES;              (* DER, one behind the other *)
+    host*: STRING; now*, purpose*: INTEGER;
+    want*, errorAt*: INTEGER;
+    openssl*: INTEGER; why*: STRING     (* why it differs *)
+  END;
+
+(* The usual chain: Leaf, signed by Middle, signed by Root. *)
+PROCEDURE Usual(VAR c: Case; leaf, middle, root: Forge.Spec);
+BEGIN c.chain := Forge.Issue(leaf) + Forge.Issue(middle); c.roots := Forge.Issue(root) END Usual;
+
+PROCEDURE Expect(VAR c: Case; name: STRING; want, errorAt: INTEGER);
+BEGIN c.name := name; c.want := want; c.errorAt := errorAt END Expect;
+
+PROCEDURE Differ(VAR c: Case; openssl: INTEGER; why: STRING);
+BEGIN c.openssl := openssl; c.why := why END Differ;
+
+(* The leaf has one alternative name and Middle one constraint. *)
+PROCEDURE Limit(VAR c: Case; VAR leaf, middle: Forge.Spec; names, constraints: BYTES; name: STRING; allowed: BOOLEAN);
+BEGIN
+  leaf.names := Forge.DNS("www.example.org") + names; middle.constraints := constraints;
+  IF allowed THEN Expect(c, name, Certificates.Ok, -1) ELSE Expect(c, name, Certificates.NameNotAllowed, 1) END
+END Limit;
+
+(* Case number, from 0. FALSE when there is none. *)
+PROCEDURE Get*(number: INTEGER; VAR case: Case): BOOLEAN;
+VAR c: Case; leaf, middle, root, other: Forge.Spec; ok, usual: BOOLEAN; org: BYTES;
+
+  (* The host that is asked for, the name in the certificate, and whether they fit. *)
+  PROCEDURE Host(VAR c: Case; VAR leaf: Forge.Spec; host: STRING; names: BYTES; fits: BOOLEAN);
+  BEGIN
+    c.host := host; leaf.names := names; c.name := "host " + host;
+    IF ~fits THEN c.want := Certificates.WrongHost; c.errorAt := 0 END
+  END Host;
+BEGIN
+  Forge.Leaf(leaf); leaf.issuer := "Middle"; leaf.signer := 101;
+  Forge.Authority(middle, "Middle", 101, "Root", 100); Forge.Authority(root, "Root", 100, "Root", 100);
+  c.host := "www.example.org"; c.now := Now; c.purpose := Certificates.Server; Expect(c, "usual", Certificates.Ok, -1);
+  ok := TRUE; usual := TRUE; org := Forge.S(Forge.Pair("55040A", Forge.Text8(12, "Example Org")));
+  CASE number OF
+    0:
+  | 1: Host(c, leaf, "WWW.Example.ORG", leaf.names, TRUE)
+  | 2: Host(c, leaf, "www.example.org.", leaf.names, TRUE); Differ(c, Refuses, "a dot at the end of the host is taken off")
+  | 3: Host(c, leaf, "example.org", leaf.names, FALSE)
+  | 4: Host(c, leaf, "a.www.example.org", leaf.names, FALSE)
+  | 5: Host(c, leaf, "www.example.org", Forge.DNS("*.example.org"), TRUE)
+  | 6: Host(c, leaf, "example.org", Forge.DNS("*.example.org"), FALSE)
+  | 7: Host(c, leaf, "a.b.example.org", Forge.DNS("*.example.org"), FALSE)
+  | 8: Host(c, leaf, "www.example.org", Forge.DNS("w*.example.org"), FALSE); Differ(c, Accepts, "an asterisk must be a whole label")
+  | 9: Host(c, leaf, "www.example.org", Forge.DNS("*w.example.org"), FALSE); Differ(c, Accepts, "an asterisk must be a whole label")
+  | 10: Host(c, leaf, "www.example.org", Forge.DNS("www.*.org"), FALSE)
+  | 11: Host(c, leaf, "example.org", Forge.DNS("*.org"), FALSE)
+  | 12: Host(c, leaf, "www.example.org", Forge.DNS("*"), FALSE)
+  | 13: Host(c, leaf, "www.example.org", Forge.DNS("*.*.org"), FALSE)
+  | 14: Host(c, leaf, "xn--bcher-kva.example.org", Forge.DNS("*.example.org"), TRUE)
+  | 15: Host(c, leaf, "www.example.org", Forge.DNS("other.example") + Forge.DNS("www.example.org"), TRUE)
+  | 16: Host(c, leaf, "192.0.2.7", Forge.IP("C0000207"), TRUE)
+  | 17: Host(c, leaf, "192.0.2.8", Forge.IP("C0000207"), FALSE)
+  | 18: Host(c, leaf, "192.0.2.7", Forge.DNS("192.0.2.7"), FALSE)
+  | 19: Host(c, leaf, "192.0.2.7", Forge.DNS("*.0.2.7"), FALSE)
+  | 20: Host(c, leaf, "2001:db8::1", Forge.IP("20010DB8000000000000000000000001"), TRUE)
+  | 21: Host(c, leaf, "2001:DB8:0::2", Forge.IP("20010DB8000000000000000000000001"), FALSE)
+  | 22: Host(c, leaf, "::ffff:192.0.2.7", Forge.IP("C0000207"), FALSE)
+  | 23: Host(c, leaf, "Leaf", Forge.Hex(""), FALSE)
+  | 24: Host(c, leaf, "www.example.org", Forge.Mail("www@example.org") + Forge.URI("https://www.example.org"), FALSE)
+
+  | 30: c.now := leaf.until; c.name := "last second"
+  | 31: c.now := leaf.until + 1; Expect(c, "expired", Certificates.Expired, 0)
+  | 32: c.now := leaf.from; c.name := "first second"
+  | 33: c.now := leaf.from - 1; root.from := 0; middle.from := 0; Expect(c, "not yet valid", Certificates.NotYetValid, 0)
+  | 34: middle.until := Now - 1; Expect(c, "middle expired", Certificates.Expired, 1)
+  | 35: root.until := Now - 1; Expect(c, "root expired", Certificates.Expired, -1)
+  | 36: root.from := Now + 1; Expect(c, "root not yet valid", Certificates.NotYetValid, -1)
+  | 37: leaf.until := Now - 1; c.host := "other.example"; Expect(c, "expired and wrong host", Certificates.WrongHost, 0)
+  | 38: leaf.until := Now - 1; leaf.signer := 102; Expect(c, "expired and forged", Certificates.NotAuthentic, 0)
+  | 39: leaf.until := Now - 1; leaf.purposes := "2"; Expect(c, "expired and for clients", Certificates.WrongPurpose, 0)
+  | 40: leaf.until := 4102444800; middle.until := 4102444800; root.until := 253402300799; c.now := 4102444799; c.name := "far years"
+  | 41: leaf.from := -1000000000; c.name := "begins in 1938"
+
+  | 50: middle.authority := FALSE; middle.usage := 80H; Expect(c, "middle is no authority", Certificates.NotAuthority, 1)
+  | 51: middle.authority := FALSE; middle.usage := Forge.Absent; Expect(c, "middle says nothing", Certificates.NotAuthority, 1)
+  | 52: middle.usage := 80H; Expect(c, "middle must not sign", Certificates.NotAuthority, 1)
+  | 53: middle.usage := Forge.Absent; c.name := "middle without key usage"
+  | 54: root.authority := FALSE; root.usage := Forge.Absent; Expect(c, "root is no authority", Certificates.NotAuthority, -1)
+  | 55: middle.v1 := TRUE; Expect(c, "middle of version 1", Certificates.NotAuthority, 1)
+  | 56: root.v1 := TRUE; Expect(c, "root of version 1", Certificates.NotAuthority, -1); Differ(c, Accepts, "a trusted authority must say that it is one")
+  | 57: middle.maxPath := 0; c.name := "length 0, none below"
+  | 58: root.maxPath := 0; Expect(c, "length 0, one below", Certificates.PathTooLong, -1)
+  | 59: root.maxPath := 1; c.name := "length 1, one below"
+  | 60: root.maxPath := 300; c.name := "length 300"
+  | 61: (* A new key of Middle, signed by the old one: does not count for the length. *)
+      usual := FALSE; middle.maxPath := 0; root.maxPath := 1; leaf.signer := 103;
+      Forge.Authority(other, "Middle", 103, "Middle", 101);
+      (* Key identifiers, without which OpenSSL takes it for the end of the chain. *)
+      other.more := Forge.Extension("551D23", FALSE, Forge.S(Forge.Hex("8001AA"))) + Forge.Extension("551D0E", FALSE, Forge.Hex("0401BB"));
+      middle.more := Forge.Extension("551D0E", FALSE, Forge.Hex("0401AA")); c.name := "own successor is not counted";
+      c.chain := Forge.Issue(leaf) + (Forge.Issue(other) + Forge.Issue(middle)); c.roots := Forge.Issue(root)
+  | 62: usual := FALSE; middle.maxPath := 0; leaf.issuer := "Low"; leaf.signer := 103;
+      Forge.Authority(other, "Low", 103, "Middle", 101); Expect(c, "middle length 0, one below", Certificates.PathTooLong, 2);
+      c.chain := Forge.Issue(leaf) + (Forge.Issue(other) + Forge.Issue(middle)); c.roots := Forge.Issue(root)
+
+  | 70: leaf.purposes := "2"; Expect(c, "for clients only", Certificates.WrongPurpose, 0)
+  | 71: leaf.purposes := "12"; c.name := "for both"
+  | 72: leaf.purposes := ""; c.name := "for anything"
+  | 73: leaf.purposes := "0"; Expect(c, "any purpose", Certificates.WrongPurpose, 0)
+  | 74: middle.purposes := "2"; Expect(c, "middle for clients only", Certificates.WrongPurpose, 1)
+  | 75: middle.purposes := "12"; c.name := "middle for both"
+  | 76: root.purposes := "4"; Expect(c, "root for mail only", Certificates.WrongPurpose, -1)
+  | 77: leaf.usage := 20H; Expect(c, "key for encipherment only", Certificates.WrongPurpose, 0); Differ(c, Accepts, "TLS 1.3 signs, so the key must be for signatures")
+  | 78: leaf.usage := 40H; Expect(c, "key for contracts only", Certificates.WrongPurpose, 0)
+  | 79: leaf.usage := Forge.Absent; c.name := "key without usage"
+  | 80: c.purpose := Certificates.Client; c.host := ""; leaf.purposes := "2"; c.name := "client"
+  | 81: c.purpose := Certificates.Client; c.host := ""; Expect(c, "client with a server's", Certificates.WrongPurpose, 0)
+  | 82: c.purpose := Certificates.Client; c.host := ""; leaf.purposes := ""; leaf.names := Forge.Hex(""); c.name := "client without names"
+
+  | 90: leaf.signer := 102; Expect(c, "forged leaf", Certificates.NotAuthentic, 0)
+  | 91: middle.signer := 102; Expect(c, "forged middle", Certificates.NotAuthentic, 1)
+  | 92: root.signer := 102; c.name := "the signature of a root does not matter"
+  | 93: usual := FALSE; c.chain := Forge.Issue(leaf); c.roots := Forge.Issue(root); Expect(c, "middle is missing", Certificates.UnknownIssuer, 0)
+  | 94: usual := FALSE; c.chain := Forge.Issue(leaf) + (Forge.Issue(middle) + Forge.Issue(root)); root.subject := "Else"; c.roots := Forge.Issue(root);
+      Expect(c, "root is sent but not trusted", Certificates.UnknownIssuer, 2)
+  | 95: usual := FALSE; leaf.issuer := "Leaf"; leaf.signer := 1; c.chain := Forge.Issue(leaf); c.roots := Forge.Issue(root);
+      Expect(c, "signed by itself", Certificates.UnknownIssuer, 0)
+  | 96: usual := FALSE; leaf.issuer := "Leaf"; leaf.signer := 1; c.chain := Forge.Issue(leaf); c.roots := c.chain; c.name := "signed by itself and trusted"
+  | 97: usual := FALSE; c.chain := Forge.Issue(leaf); c.roots := Forge.Issue(middle); c.name := "middle is trusted"
+  | 98: usual := FALSE; c.chain := Forge.Issue(leaf); c.roots := c.chain; c.name := "leaf is trusted"
+  | 99: usual := FALSE; c.chain := Forge.Issue(leaf); c.roots := c.chain; c.now := leaf.until + 1; Expect(c, "leaf is trusted and expired", Certificates.Expired, 0)
+  | 100: usual := FALSE; c.chain := Forge.Issue(leaf) + (Forge.Issue(root) + Forge.Issue(middle)); c.roots := Forge.Issue(root); c.name := "other order"
+  | 101: usual := FALSE; c.chain := Forge.Issue(leaf) + Forge.Issue(middle); leaf.subject := "Unused"; leaf.key := 9; c.roots := Forge.Issue(leaf) + Forge.Issue(root); c.name := "several roots"
+  | 102: leaf.issuer := "middle"; Expect(c, "issuer in other letters", Certificates.UnknownIssuer, 0); Differ(c, Accepts, "names in a path must be the same bytes")
+  | 103: (* Two authorities called Middle. The wrong one comes first. *)
+      usual := FALSE; Forge.Authority(other, "Middle", 104, "Root", 100); c.name := "two of one name";
+      c.chain := Forge.Issue(leaf) + (Forge.Issue(other) + Forge.Issue(middle)); c.roots := Forge.Issue(root); Differ(c, Refuses, "all issuers of the right name are tried")
+  | 104: usual := FALSE; Forge.Authority(other, "Middle", 101, "Gone", 110); c.name := "two ways, one ends";
+      c.chain := Forge.Issue(leaf) + (Forge.Issue(other) + Forge.Issue(middle)); c.roots := Forge.Issue(root); Differ(c, Refuses, "all ways are tried")
+  | 105: (* A and B sign each other. *)
+      usual := FALSE; Forge.Authority(middle, "A", 101, "B", 102); Forge.Authority(other, "B", 102, "A", 101); leaf.issuer := "A";
+      c.chain := Forge.Issue(leaf) + (Forge.Issue(middle) + Forge.Issue(other)); c.roots := Forge.Issue(root); Expect(c, "circle", Certificates.UnknownIssuer, 2)
+
+  | 110: leaf.outer := Forge.S(Forge.Hex("06092A864886F70D01010B0500")); Expect(c, "algorithms differ", Certificates.WrongAlgorithm, 0)
+  | 111: leaf.inner := Forge.S(Forge.Hex("06092A864886F70D01010B0500")); Expect(c, "algorithms differ inside", Certificates.WrongAlgorithm, 0)
+  | 112: leaf.inner := Forge.S(Forge.Hex("06092A864886F70D01010B0500")); leaf.outer := leaf.inner; Expect(c, "RSA named, Ed25519 used", Certificates.NotAuthentic, 0)
+  | 113: leaf.inner := Forge.S(Forge.Hex("06092A864886F70D0101050500")); leaf.outer := leaf.inner; Expect(c, "SHA-1", Certificates.WeakAlgorithm, 0)
+  | 114: leaf.inner := Forge.S(Forge.Hex("06072A8648CE3D0401")); leaf.outer := leaf.inner; Expect(c, "ECDSA with SHA-1", Certificates.WeakAlgorithm, 0)
+  | 115: leaf.inner := Forge.S(Forge.Hex("06032B6571")); leaf.outer := leaf.inner; Expect(c, "Ed448", Certificates.Unsupported, 0)
+  | 116: leaf.inner := Forge.S(Forge.Hex("06032B65700500")); leaf.outer := leaf.inner; Expect(c, "Ed25519 with parameters", Certificates.Unsupported, 0); Differ(c, Accepts, "RFC 8410 forbids parameters")
+  | 117: leaf.keyDER := Forge.S(Forge.S(Forge.Hex("06032B656E")) + (Forge.Hex("032100") + Forge.Part(Forge.PublicKey(1), 12, 32))); Expect(c, "a key of another kind", Certificates.Unsupported, 0); Differ(c, Accepts, "every key in a path must be of a supported kind")
+  | 118: (* Two ways fail. The one that is right but for the time is reported, in whatever order they come. *)
+      usual := FALSE; Forge.Authority(other, "Middle", 104, "Root", 100); middle.until := Now - 1; Expect(c, "expired, after a wrong one", Certificates.Expired, 2);
+      c.chain := Forge.Issue(leaf) + (Forge.Issue(other) + Forge.Issue(middle)); c.roots := Forge.Issue(root)
+  | 119: usual := FALSE; Forge.Authority(other, "Middle", 104, "Root", 100); middle.until := Now - 1; Expect(c, "expired, before a wrong one", Certificates.Expired, 1);
+      c.chain := Forge.Issue(leaf) + (Forge.Issue(middle) + Forge.Issue(other)); c.roots := Forge.Issue(root)
+
+  | 120: leaf.more := Forge.Extension("2A0304", FALSE, Forge.Hex("0500")); c.name := "unknown extension"
+  | 121: leaf.more := Forge.Extension("2A0304", TRUE, Forge.Hex("0500")); Expect(c, "unknown critical extension", Certificates.UnknownExtension, 0)
+  | 122: middle.more := Forge.Extension("2A0304", TRUE, Forge.Hex("0500")); Expect(c, "unknown critical extension in the middle", Certificates.UnknownExtension, 1)
+  | 123: root.more := Forge.Extension("2A0304", TRUE, Forge.Hex("0500")); Expect(c, "unknown critical extension in the root", Certificates.UnknownExtension, -1)
+  | 124: leaf.constraints := Forge.Permit(Forge.DNS("example.org")); Expect(c, "constraints without authority", Certificates.UnknownExtension, 0); Differ(c, Accepts, "critical constraints below which nothing stands cannot be enforced")
+  | 125: leaf.constraints := Forge.Permit(Forge.DNS("example.org")); leaf.plainConstraints := TRUE; c.name := "constraints without authority, not critical"
+  | 126: middle.more := Forge.Extension("551D20", TRUE, Forge.S(Forge.S(Forge.Hex("0604551D2000")))); Expect(c, "critical policies", Certificates.UnknownExtension, 1); Differ(c, Accepts, "policies are not supported")
+
+  | 200: Limit(c, leaf, middle, Forge.Hex(""), Forge.Permit(Forge.DNS("example.org")), "permit example.org", TRUE)
+  | 201: Limit(c, leaf, middle, Forge.Hex(""), Forge.Permit(Forge.DNS("EXAMPLE.org")), "permit EXAMPLE.org", TRUE)
+  | 202: Limit(c, leaf, middle, Forge.Hex(""), Forge.Permit(Forge.DNS("www.example.org")), "permit www.example.org", TRUE)
+  | 203: Limit(c, leaf, middle, Forge.Hex(""), Forge.Permit(Forge.DNS("ww.example.org")), "permit ww.example.org", FALSE)
+  | 204: Limit(c, leaf, middle, Forge.Hex(""), Forge.Permit(Forge.DNS("w.example.org")), "permit w.example.org", FALSE)
+  | 205: Limit(c, leaf, middle, Forge.Hex(""), Forge.Permit(Forge.DNS(".example.org")), "permit .example.org", TRUE)
+  | 206: Limit(c, leaf, middle, Forge.Hex(""), Forge.Permit(Forge.DNS(".www.example.org")), "permit .www.example.org", FALSE)
+  | 207: Limit(c, leaf, middle, Forge.Hex(""), Forge.Permit(Forge.DNS("")), "permit all", TRUE)
+  | 208: Limit(c, leaf, middle, Forge.Hex(""), Forge.Exclude(Forge.DNS("")), "exclude all", FALSE)
+  | 209: Limit(c, leaf, middle, Forge.Hex(""), Forge.Exclude(Forge.DNS("example.org")), "exclude example.org", FALSE)
+  | 210: Limit(c, leaf, middle, Forge.Hex(""), Forge.Exclude(Forge.DNS("other.org")), "exclude other.org", TRUE)
+  | 211: Limit(c, leaf, middle, Forge.DNS("evil.net"), Forge.Permit(Forge.DNS("example.org")), "one of two is outside", FALSE)
+  | 212: Limit(c, leaf, middle, Forge.Hex(""), Forge.T(0A0H, Forge.S(Forge.DNS("a.net")) + Forge.S(Forge.DNS("example.org"))), "permit two", TRUE)
+  | 213: Limit(c, leaf, middle, Forge.Hex(""), Forge.Permit(Forge.DNS("example.org")) + Forge.Exclude(Forge.DNS("www.example.org")), "permitted and excluded", FALSE)
+  | 214: Limit(c, leaf, middle, Forge.DNS("*.example.org"), Forge.Exclude(Forge.DNS("secret.example.org")), "asterisk over an excluded name", FALSE); Differ(c, Accepts, "an asterisk could stand for the excluded name")
+  | 215: Limit(c, leaf, middle, Forge.DNS("*.example.org"), Forge.Exclude(Forge.DNS("secret.example.com")), "asterisk elsewhere", TRUE)
+  | 216: Limit(c, leaf, middle, Forge.IP("0A010203"), Forge.Permit(Forge.IP("0A000000FF000000")), "permit 10.0.0.0/8", TRUE)
+  | 217: Limit(c, leaf, middle, Forge.IP("0B010203"), Forge.Permit(Forge.IP("0A000000FF000000")), "permit 10.0.0.0/8 only", FALSE)
+  | 218: Limit(c, leaf, middle, Forge.IP("20010DB8000000000000000000000001"), Forge.Permit(Forge.IP("0A000000FF000000")), "permit 10.0.0.0/8 and no other family", FALSE)
+  | 219: Limit(c, leaf, middle, Forge.IP("0A010203"), Forge.Exclude(Forge.IP("0000000000000000")), "exclude all of IPv4", FALSE)
+  | 220: Limit(c, leaf, middle, Forge.IP("0A010203"), Forge.Exclude(Forge.IP("0A010200FFFFFF00")), "exclude 10.1.2.0/24", FALSE)
+  | 221: Limit(c, leaf, middle, Forge.IP("0A010303"), Forge.Exclude(Forge.IP("0A010200FFFFFF00")), "exclude another network", TRUE)
+  | 222: Limit(c, leaf, middle, Forge.Mail("ann@example.org"), Forge.Permit(Forge.Mail("example.org")), "permit mail of a host", TRUE)
+  | 223: Limit(c, leaf, middle, Forge.Mail("ann@mx.example.org"), Forge.Permit(Forge.Mail("example.org")), "permit mail of a host, not below", FALSE)
+  | 224: Limit(c, leaf, middle, Forge.Mail("ann@mx.example.org"), Forge.Permit(Forge.Mail(".example.org")), "permit mail below a host", TRUE)
+  | 225: Limit(c, leaf, middle, Forge.Mail("ann@example.org"), Forge.Permit(Forge.Mail(".example.org")), "permit mail below a host only", FALSE)
+  | 226: Limit(c, leaf, middle, Forge.Mail("ann@example.org"), Forge.Permit(Forge.Mail("ann@EXAMPLE.org")), "permit a mailbox", TRUE)
+  | 227: Limit(c, leaf, middle, Forge.Mail("Ann@example.org"), Forge.Permit(Forge.Mail("ann@example.org")), "permit a mailbox in other letters", FALSE)
+  | 228: Limit(c, leaf, middle, Forge.Mail("Ann@example.org"), Forge.Exclude(Forge.Mail("ann@example.org")), "exclude a mailbox in other letters", FALSE); Differ(c, Accepts, "a doubt counts against an excluded name")
+  | 229: Limit(c, leaf, middle, Forge.Mail("bob@example.org"), Forge.Exclude(Forge.Mail("ann@example.org")), "exclude another mailbox", TRUE)
+  | 230: Limit(c, leaf, middle, Forge.URI("https://a.example.org/"), Forge.Permit(Forge.URI("example.org")), "constraint on URIs", FALSE)
+  | 231: Limit(c, leaf, middle, Forge.Hex(""), Forge.Permit(Forge.URI("example.org")), "constraint on URIs, none there", TRUE)
+  | 232: leaf.subjectDER := Forge.S(Forge.Pair("55040A", Forge.Text8(12, "Example Org")) + Forge.Pair("550403", Forge.Text8(12, "x")));
+      Limit(c, leaf, middle, Forge.Hex(""), Forge.Permit(Forge.Directory(org)), "permit an organization", TRUE)
+  | 233: Limit(c, leaf, middle, Forge.Hex(""), Forge.Permit(Forge.Directory(org)), "permit another organization", FALSE)
+  | 234: leaf.subjectDER := Forge.S(Forge.Pair("55040A", Forge.Text8(19, " example  ORG ")));
+      Limit(c, leaf, middle, Forge.Hex(""), Forge.Permit(Forge.Directory(org)), "permit an organization, other spelling", TRUE)
+  | 235: leaf.subjectDER := Forge.S(Forge.Pair("55040A", Forge.Text8(19, "example ORG")));
+      Limit(c, leaf, middle, Forge.Hex(""), Forge.Exclude(Forge.Directory(org)), "exclude an organization, other spelling", FALSE)
+  | 236: leaf.subjectDER := Forge.S(Forge.Pair("55040A", Forge.Text8(12, "\u{D6}rg")));
+      Limit(c, leaf, middle, Forge.Hex(""), Forge.Exclude(Forge.Directory(Forge.S(Forge.Pair("55040A", Forge.Text8(12, "\u{F6}RG"))))), "exclude letters beyond ASCII", FALSE); Differ(c, Accepts, "a doubt counts against an excluded name")
+  | 237: leaf.subjectDER := Forge.S(Forge.Pair("2A864886F70D010901", Forge.Text8(22, "ann@evil.net")));
+      Limit(c, leaf, middle, Forge.Hex(""), Forge.Permit(Forge.Mail("example.org")), "mail in the subject", FALSE)
+  | 238: root.constraints := Forge.Permit(Forge.DNS("example.net")); Expect(c, "constraint of the root", Certificates.NameNotAllowed, -1)
+  | 239: root.constraints := Forge.Exclude(Forge.Directory(Forge.Named("Middle"))); Expect(c, "root excludes the middle", Certificates.NameNotAllowed, -1)
+  | 240: Limit(c, leaf, middle, Forge.Hex(""), Forge.Permit(Forge.DNS("example.net")), "constraint that is not critical", FALSE); middle.plainConstraints := TRUE
+  ELSE ok := FALSE END;
+  IF ok THEN
+    IF usual THEN Usual(c, leaf, middle, root) END;
+    case := c
+  END;
+  RETURN ok
+END Get;
+END Cases.

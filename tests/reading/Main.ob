@@ -1,0 +1,305 @@
+MODULE Main;
+(* What Read takes and refuses, what Get and Explain say, and which hosts are well-formed. *)
+IMPORT Certificates := TLS.Certificates, Forge, IO, IO.Console, IO.Files, Text;
+
+CONST Now = Forge.Start + Forge.Day;
+
+VAR calls: INTEGER; kept: Certificates.List;        (* stays as it is when reading fails *)
+
+(* calls counts the checks, to find the one that fails. *)
+PROCEDURE Expect(what: STRING; is, want: INTEGER);
+BEGIN
+  INC(calls);
+  IF is # want THEN ASSERT(Console.PrintLine("check " + (Text.FromInt(calls) + (": " + (what + (" is " + (Text.FromInt(is) + (" and not " + Text.FromInt(want)))))))) = IO.Ok) END;
+  ASSERT(is = want)
+END Expect;
+
+PROCEDURE Refused(data: BYTES; want, at: INTEGER);
+VAR list: Certificates.List; errorAt, status: INTEGER; c: Certificates.Certificate;
+BEGIN
+  list := kept; errorAt := -7; status := Certificates.Read(data, list, errorAt);
+  Expect("status", status, want); Expect("errorAt", errorAt, at);
+  ASSERT(Certificates.Count(list) = 1); ASSERT(Certificates.Get(list, 0, c)); ASSERT(c.subject = "CN=Kept");
+  ASSERT(Certificates.Add(data, list, errorAt) = want); ASSERT(Certificates.Count(list) = 1)
+END Refused;
+
+PROCEDURE Accepted(data: BYTES; count: INTEGER);
+VAR list: Certificates.List; errorAt: INTEGER;
+BEGIN
+  errorAt := -7; Expect("status", Certificates.Read(data, list, errorAt), Certificates.Ok); ASSERT(errorAt = -1); ASSERT(Certificates.Count(list) = count)
+END Accepted;
+
+PROCEDURE Usual(): BYTES;
+VAR s: Forge.Spec;
+BEGIN Forge.Leaf(s); RETURN Forge.Issue(s) END Usual;
+
+PROCEDURE Files1;
+CONST Path = "certificates-test.pem";
+VAR pem, body: STRING; der: BYTES; list: Certificates.List; errorAt, why, i: INTEGER; report: Files.Report;
+BEGIN
+  der := Usual(); pem := Forge.PEM(der);
+  Accepted(der, 1); Accepted(der + (der + der), 3); Accepted(Text.Encode(pem), 1); Accepted(Text.Encode(pem + pem), 2);
+  Accepted(Text.Encode("0 s:CN=x\nsome words\n\n" + (pem + ("\nmore\n" + pem))), 2);
+  ASSERT(Text.Replace(pem, "\n", "\r\n", body)); Accepted(Text.Encode(body), 1);
+  ASSERT(Text.Replace(pem, "\n", " \t\n", body)); Accepted(Text.Encode(body), 1);
+  ASSERT(Text.Replace(pem, "\n", "\n\n", body)); Accepted(Text.Encode(body), 1);
+  ASSERT(Text.Substr(pem, 0, LEN(pem) - 1, body)); Accepted(Text.Encode(body), 1);
+  Accepted(Text.Encode("-----BEGIN PRIVATE KEY-----\n?? not looked at\n-----END PRIVATE KEY-----\n" + pem), 1);
+
+  Refused(BYTES(""::bytes), Certificates.NoCertificate, -1); Refused(BYTES("0"::bytes), Certificates.NoCertificate, -1);
+  Refused(BYTES("hello"::bytes), Certificates.NoCertificate, -1);
+  Refused(BYTES("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n"::bytes), Certificates.NoCertificate, -1);
+  Refused(Text.Encode(" " + pem), Certificates.NoCertificate, -1);
+  Refused(BYTES("-----BEGIN CERTIFICATE----\n"::bytes), Certificates.Syntax, 0);
+  Refused(BYTES("x\n-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n"::bytes), Certificates.Syntax, 2);
+  Refused(BYTES("x\n-----BEGIN CERTIFICATE-----\nMA=\n-----END CERTIFICATE-----\n"::bytes), Certificates.Syntax, 2);
+  Refused(BYTES("x\n-----BEGIN CERTIFICATE-----\nM!==\n-----END CERTIFICATE-----\n"::bytes), Certificates.Syntax, 2);
+  Refused(BYTES("x\n-----BEGIN CERTIFICATE-----\nMAA=\n-----END PRIVATE KEY-----\n"::bytes), Certificates.Syntax, 2);
+  Refused(Text.Encode(pem + "-----BEGIN CERTIFICATE-----\nMAAA"), Certificates.Truncated, LEN(pem));
+  Refused(Text.Encode(pem + "-----BEGIN CERTIFICATE-----\nMAAA\n"), Certificates.Truncated, LEN(pem));
+  Refused(Text.Encode(pem + "-----BEGIN CERTIFICATE-----"), Certificates.Truncated, LEN(pem));
+  FOR i := 30 TO LEN(pem) - 3 BY 7 DO ASSERT(Text.Substr(pem, 0, i, body)); Refused(Text.Encode(body), Certificates.Truncated, 0) END;
+  Refused(Text.Encode(Forge.PEM(der + der)), Certificates.Syntax, 0); Refused(Text.Encode(Forge.PEM(der + Forge.Byte(0))), Certificates.Syntax, 0);
+  Refused(der + Forge.Byte(0), Certificates.Syntax, LEN(der)); Refused(der + Forge.Byte(30H), Certificates.Truncated, LEN(der));
+  Refused(Forge.Hex("30800000"), Certificates.Syntax, 0); Refused(Forge.Hex("3085"), Certificates.Syntax, 0);
+
+  ASSERT(Files.WriteText(Path, pem + pem, report) = IO.Ok);
+  ASSERT(Certificates.LoadFile(Path, list, errorAt) = Certificates.Ok); ASSERT((Certificates.Count(list) = 2) & (errorAt = -1));
+  ASSERT(Files.WriteText(Path, pem + "-----BEGIN CERTIFICATE-----\n", report) = IO.Ok);
+  ASSERT(Certificates.LoadFile(Path, list, errorAt) = Certificates.Truncated); ASSERT((Certificates.Count(list) = 2) & (errorAt = LEN(pem)));
+  ASSERT(Files.Remove(Path, why) = IO.Ok);
+  ASSERT(Certificates.LoadFile(Path, list, errorAt) = Certificates.FileMissing); ASSERT((Certificates.Count(list) = 2) & (errorAt = -1));
+  ASSERT(Certificates.LoadFile(".", list, errorAt) = Certificates.CannotRead)
+END Files1;
+
+(* A certificate with these extensions, none of them right. *)
+PROCEDURE Bad(extensions: BYTES);
+VAR s: Forge.Spec;
+BEGIN Forge.Leaf(s); s.extensions := extensions; Refused(Forge.Issue(s), Certificates.Syntax, 0) END Bad;
+
+PROCEDURE Fine(extensions: BYTES);
+VAR s: Forge.Spec;
+BEGIN Forge.Leaf(s); s.extensions := extensions; Accepted(Forge.Issue(s), 1) END Fine;
+
+PROCEDURE BadName(name: BYTES);
+BEGIN Bad(Forge.Extension("551D11", FALSE, Forge.S(name))) END BadName;
+
+PROCEDURE BadLimit(content: STRING);
+BEGIN Bad(Forge.Extension("551D1E", TRUE, Forge.S(Forge.Hex(content)))) END BadLimit;
+
+PROCEDURE Extensions;
+VAR one, two, flags: BYTES; none: BYTES;
+BEGIN
+  one := Forge.Extension("2A0304", FALSE, none); two := Forge.Extension("2A0305", FALSE, none);
+  Fine(one + two); Bad(one + one); Bad(one + (two + one));
+  Bad(Forge.S(Forge.Hex("06032A0304010100") + Forge.T(4, none)));                 (* FALSE is the default *)
+  Bad(Forge.S(Forge.Hex("06032A0304010101") + Forge.T(4, none)));                 (* TRUE is 255 *)
+  Bad(Forge.S(Forge.Hex("06032A0304"))); Bad(Forge.S(Forge.T(4, none))); Bad(Forge.S(Forge.Hex("06032A0304040005000")));
+  Bad(Forge.S(Forge.Hex("06032A0380") + Forge.T(4, none))); Bad(Forge.S(Forge.Hex("0600") + Forge.T(4, none))); Bad(Forge.S(Forge.Hex("0603298003") + Forge.T(4, none)));
+  Bad(one + Forge.Hex("0500"));
+  (* A length has one spelling, the shortest. *)
+  Fine(Forge.Hex("300606022A030400")); Bad(Forge.Hex("30810606022A030400")); Bad(Forge.Hex("3082000606022A030400")); Bad(Forge.Hex("308006022A0304000000"));
+
+  flags := Forge.Hex("0101FF");
+  Fine(Forge.Extension("551D13", TRUE, Forge.S(none))); Fine(Forge.Extension("551D13", TRUE, Forge.S(flags + Forge.Hex("020100"))));
+  Bad(Forge.Extension("551D13", TRUE, Forge.S(Forge.Hex("020100")))); Bad(Forge.Extension("551D13", TRUE, Forge.S(Forge.Hex("010100"))));
+  Bad(Forge.Extension("551D13", TRUE, Forge.S(flags + Forge.Hex("0201FF")))); Bad(Forge.Extension("551D13", TRUE, Forge.S(flags + Forge.Hex("02020001"))));
+  Bad(Forge.Extension("551D13", TRUE, Forge.S(flags + Forge.Hex("0200")))); Bad(Forge.Extension("551D13", TRUE, Forge.S(flags) + Forge.Hex("00")));
+  Bad(Forge.Extension("551D13", TRUE, none)); Bad(Forge.Extension("551D13", TRUE, Forge.S(flags + Forge.Hex("0201000500"))));
+
+  Fine(Forge.Extension("551D0F", TRUE, Forge.Hex("03020780"))); Fine(Forge.Extension("551D0F", TRUE, Forge.Hex("0303070080")));
+  Fine(Forge.Extension("551D0F", TRUE, Forge.Hex("0303070600")));                  (* as in the Trustwave roots *)
+  Bad(Forge.Extension("551D0F", TRUE, Forge.Hex("030207C0"))); Bad(Forge.Extension("551D0F", TRUE, Forge.Hex("03020880")));
+  Bad(Forge.Extension("551D0F", TRUE, Forge.Hex("030100"))); Bad(Forge.Extension("551D0F", TRUE, Forge.Hex("0300"))); Bad(Forge.Extension("551D0F", TRUE, Forge.Hex("0302078000")));
+  Bad(Forge.Extension("551D25", TRUE, Forge.S(none))); Bad(Forge.Extension("551D25", TRUE, Forge.S(Forge.Hex("0500"))));
+
+  Bad(Forge.Extension("551D11", TRUE, Forge.S(none))); BadName(Forge.T(82H, none)); BadName(Forge.T(82H, Forge.Hex("6100"))); BadName(Forge.DNS("a b"));
+  BadName(Forge.T(82H, Forge.Hex("E9"))); BadName(Forge.IP("C00002")); BadName(Forge.IP("C000020700")); BadName(Forge.T(89H, none)); BadName(Forge.T(2, none));
+  BadName(Forge.Directory(none)); BadName(Forge.Directory(Forge.Named("x") + Forge.Named("y"))); BadName(Forge.DNS("a") + Forge.Byte(0));
+  Fine(Forge.Extension("551D11", FALSE, Forge.S(Forge.T(0A0H, none) + (Forge.T(88H, Forge.Hex("2A")) + Forge.IP("C0000207")))));
+
+  BadLimit(""); BadLimit("A000"); BadLimit("A0023000"); BadLimit("A1053003820161" + "A0053003820161"); BadLimit("A0053003820161" + "A0053003820161");
+  BadLimit("A0083006820161800100"); BadLimit("A0083006820161810105"); BadLimit("A0063004870200FF"); BadLimit("A00C300A8708C0000200FF00FF00");
+  BadLimit("A00C300A8708C0000200FFFFFF01"); BadLimit("A00C300A8708C0000200FFFFFD00"); Fine(Forge.Extension("551D1E", TRUE, Forge.S(Forge.Hex("A00C300A8708C0000200FFFFFE00"))));
+  Fine(Forge.Extension("551D1E", TRUE, Forge.S(Forge.Hex("A0053003820161A1053003820162"))))
+END Extensions;
+
+(* The body of a certificate made by hand, to damage every field. *)
+PROCEDURE Made(version, serial, algorithm, issuer, from, until, subject, key, rest: BYTES; want: INTEGER);
+VAR der, outer: BYTES;
+BEGIN
+  outer := Forge.S(Forge.Hex("06032B6570"));
+  der := Forge.Sign(Forge.S(version + (serial + (algorithm + (issuer + (Forge.S(from + until) + (subject + (key + rest))))))), 100, outer);
+  IF want = Certificates.Ok THEN Accepted(der, 1) ELSE Refused(der, want, 0) END
+END Made;
+
+PROCEDURE Fields;
+VAR v3, n, a, i, f, u, s, k, none, x, one: BYTES;
+
+  PROCEDURE Time(tag: INTEGER; text: STRING; want: INTEGER);
+  VAR n: BYTES;
+  BEGIN
+    n := Forge.Named("n");
+    Made(Forge.Hex("A003020102"), Forge.Hex("020101"), Forge.S(Forge.Hex("06032B6570")), n, Forge.Text8(tag, text), Forge.Text8(23, "300101000000Z"), n, Forge.PublicKey(1), Forge.Hex(""), want)
+  END Time;
+BEGIN
+  v3 := Forge.Hex("A003020102"); n := Forge.Hex("020101"); a := Forge.S(Forge.Hex("06032B6570")); i := Forge.Named("i"); s := Forge.Named("s");
+  f := Forge.Text8(23, "260101000000Z"); u := Forge.Text8(23, "270101000000Z"); k := Forge.PublicKey(1); x := Forge.T(0A3H, Forge.S(Forge.Extension("2A0304", FALSE, none)));
+  Made(v3, n, a, i, f, u, s, k, x, Certificates.Ok); Made(v3, n, a, i, f, u, s, k, none, Certificates.Ok); Made(none, n, a, i, f, u, s, k, none, Certificates.Ok);
+  Made(none, n, a, i, f, u, s, k, x, Certificates.Syntax); Made(Forge.Hex("A003020101"), n, a, i, f, u, s, k, x, Certificates.Syntax);
+  Made(Forge.Hex("A003020100"), n, a, i, f, u, s, k, none, Certificates.Syntax); Made(Forge.Hex("A003020103"), n, a, i, f, u, s, k, none, Certificates.Syntax);
+  Made(v3, Forge.Hex("020100"), a, i, f, u, s, k, x, Certificates.Ok); Made(v3, Forge.Hex("0201FF"), a, i, f, u, s, k, x, Certificates.Ok);
+  Made(v3, Forge.Hex("0200"), a, i, f, u, s, k, x, Certificates.Syntax); Made(v3, Forge.Hex("02020001"), a, i, f, u, s, k, x, Certificates.Syntax);
+  Made(v3, Forge.Hex("0202FF80"), a, i, f, u, s, k, x, Certificates.Syntax); Made(v3, Forge.Hex("02020080"), a, i, f, u, s, k, x, Certificates.Ok);
+  Made(v3, Forge.Hex("021500FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"), a, i, f, u, s, k, x, Certificates.Ok);
+  Made(v3, Forge.Hex("02160100FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"), a, i, f, u, s, k, x, Certificates.Syntax);
+  Made(v3, n, a, Forge.S(none), f, u, s, k, x, Certificates.Syntax); Made(v3, n, a, i, f, u, Forge.S(none), k, x, Certificates.Ok);
+  Made(v3, n, a, i, f, none, s, k, x, Certificates.Syntax); Made(v3, n, a, i, f, u + u, s, k, x, Certificates.Syntax);
+  Made(v3, n, a, Forge.S(Forge.T(31H, none)), f, u, s, k, x, Certificates.Syntax); Made(v3, n, a, Forge.S(Forge.T(31H, Forge.S(Forge.Hex("0603550403")))), f, u, s, k, x, Certificates.Syntax);
+  (* The pairs of one set in both orders. *)
+  one := Forge.S(Forge.Hex("06035504030C0161"));
+  Made(v3, n, a, Forge.S(Forge.T(31H, one + Forge.S(Forge.Hex("060355040A0C0161")))), f, u, s, k, x, Certificates.Ok);
+  Made(v3, n, a, Forge.S(Forge.T(31H, Forge.S(Forge.Hex("060355040A0C0161")) + one)), f, u, s, k, x, Certificates.Syntax);
+  Made(v3, n, a, i, f, u, s, Forge.S(Forge.S(Forge.Hex("06032B6570")) + Forge.Hex("03020100")), x, Certificates.Syntax);
+  Made(v3, n, a, i, f, u, s, Forge.S(Forge.S(Forge.Hex("06032B6570")) + Forge.Hex("0300")), x, Certificates.Syntax);
+  Made(v3, n, a, i, f, u, s, k, Forge.Hex("81020001") + (Forge.Hex("82020001") + x), Certificates.Ok); Made(v3, n, a, i, f, u, s, k, Forge.Hex("82020001") + (Forge.Hex("81020001") + x), Certificates.Syntax);
+  Made(none, n, a, i, f, u, s, k, Forge.Hex("81020001"), Certificates.Syntax); Made(v3, n, a, i, f, u, s, k, x + Forge.Hex("0500"), Certificates.Syntax);
+  Made(v3, n, a, i, f, u, s, k, Forge.T(0A3H, Forge.S(none)), Certificates.Syntax);
+
+  Time(23, "260228235959Z", Certificates.Ok); Time(23, "240229000000Z", Certificates.Ok); Time(24, "20000229000000Z", Certificates.Ok); Time(24, "20260101000000Z", Certificates.Ok);
+  Time(23, "260229000000Z", Certificates.Syntax); Time(24, "21000229000000Z", Certificates.Syntax); Time(23, "260431000000Z", Certificates.Syntax);
+  Time(23, "260001000000Z", Certificates.Syntax); Time(23, "261301000000Z", Certificates.Syntax); Time(23, "260100000000Z", Certificates.Syntax);
+  Time(23, "260101240000Z", Certificates.Syntax); Time(23, "260101006000Z", Certificates.Syntax); Time(23, "260101000060Z", Certificates.Syntax);
+  Time(23, "2601010000Z", Certificates.Syntax); Time(23, "260101000000", Certificates.Syntax); Time(23, "260101000000X", Certificates.Syntax); Time(23, "26010100000 Z", Certificates.Syntax);
+  Time(23, "260101000000+0100", Certificates.Syntax); Time(24, "20260101000000.5Z", Certificates.Syntax); Time(24, "260101000000Z", Certificates.Syntax); Time(22, "260101000000Z", Certificates.Syntax)
+END Fields;
+
+PROCEDURE Contents;
+VAR s: Forge.Spec; list: Certificates.List; c: Certificates.Certificate; errorAt, i: INTEGER; name: Certificates.Name; limit: Certificates.Constraint;
+    want: ARRAY 8 OF Certificates.Name;
+
+  PROCEDURE Subject(name: BYTES; want: STRING);
+  VAR s: Forge.Spec; list: Certificates.List; c: Certificates.Certificate; errorAt: INTEGER;
+  BEGIN
+    Forge.Leaf(s); s.subjectDER := name; ASSERT(Certificates.Read(Forge.Issue(s), list, errorAt) = Certificates.Ok);
+    ASSERT(Certificates.Get(list, 0, c)); ASSERT(c.subject = want)
+  END Subject;
+BEGIN
+  Forge.Leaf(s); s.serial := 0ABCDH; s.usage := 0A0H; s.purposes := "1290";
+  s.names := s.names + (Forge.IP("C0000207") + (Forge.IP("20010DB8000000000000000000000001") + (Forge.Mail("a@b.example") + (Forge.URI("https://b.example/")
+    + (Forge.Directory(Forge.Named("n")) + Forge.T(88H, Forge.Hex("2A03")))))));
+  ASSERT(Certificates.Read(Forge.Issue(s), list, errorAt) = Certificates.Ok); ASSERT(Certificates.Get(list, 0, c));
+  ASSERT((c.subject = "CN=Leaf") & (c.issuer = "CN=Root") & (c.serial = "ABCD"));
+  ASSERT((c.notBefore = Forge.Start) & (c.notAfter = Forge.Start + 365*Forge.Day));
+  ASSERT((Certificates.FormatTime(c.notBefore) = "2026-01-01T00:00:00Z") & (Certificates.FormatTime(c.notAfter + 86399) = "2027-01-01T23:59:59Z"));
+  ASSERT((c.keyKind = Certificates.Ed25519) & (c.keyBits = 256) & (c.publicKey = Forge.PublicKey(1)));
+  ASSERT(~c.authority & (c.maxPath = -1) & c.hasKeyUsage & c.hasPurposes);
+  ASSERT(c.keyUsage = {Certificates.DigitalSignature, Certificates.KeyEncipherment});
+  ASSERT(c.purposes = {Certificates.Server, Certificates.Client, Certificates.StatusSigning, Certificates.AnyPurpose});
+  ASSERT((c.names = 7) & (c.constraints = 0) & (c.der = Forge.Issue(s)));
+  want[0].kind := Certificates.DNS; want[0].text := "www.example.org"; want[1].kind := Certificates.Address; want[1].text := "192.0.2.7";
+  want[2].kind := Certificates.Address; want[2].text := "2001:db8::1"; want[3].kind := Certificates.Email; want[3].text := "a@b.example";
+  want[4].kind := Certificates.URI; want[4].text := "https://b.example/"; want[5].kind := Certificates.Directory; want[5].text := "CN=n";
+  want[6].kind := Certificates.OtherName; want[6].text := "#2A03";
+  FOR i := 0 TO 6 DO ASSERT(Certificates.GetName(c, i, name)); ASSERT((name.kind = want[i].kind) & (name.text = want[i].text)) END;
+  ASSERT(~Certificates.GetName(c, 7, name) & ~Certificates.GetName(c, -1, name) & (name.text = "#2A03")); ASSERT(~Certificates.GetConstraint(c, 0, limit));
+  ASSERT(~Certificates.Get(list, 1, c) & ~Certificates.Get(list, -1, c) & (c.serial = "ABCD"));
+
+  Forge.Authority(s, "A", 100, "A", 100); s.maxPath := 3; s.usage := Forge.Absent;
+  s.constraints := Forge.T(0A0H, Forge.S(Forge.DNS("example.org")) + Forge.S(Forge.IP("0A000000FF800000"))) + Forge.Exclude(Forge.IP("20010DB8000000000000000000000000FFFFFFFF000000000000000000000000"));
+  ASSERT(Certificates.Read(Forge.Issue(s), list, errorAt) = Certificates.Ok); ASSERT(Certificates.Get(list, 0, c));
+  ASSERT(c.authority & (c.maxPath = 3) & ~c.hasKeyUsage & ~c.hasPurposes & (c.constraints = 3) & (c.names = 0));
+  ASSERT(Certificates.GetConstraint(c, 0, limit) & limit.permitted & (limit.name.text = "example.org"));
+  ASSERT(Certificates.GetConstraint(c, 1, limit) & limit.permitted & (limit.name.text = "10.0.0.0/9") & (limit.name.kind = Certificates.Address));
+  ASSERT(Certificates.GetConstraint(c, 2, limit) & ~limit.permitted & (limit.name.text = "2001:db8::/32")); ASSERT(~Certificates.GetConstraint(c, 3, limit));
+
+  (* The last part first, and nothing that could disturb a screen. *)
+  Subject(Forge.S(Forge.Pair("550406", Forge.Text8(19, "SE")) + (Forge.Pair("55040A", Forge.Text8(12, "A, B")) + Forge.Pair("550403", Forge.Text8(12, "x")))), "CN=x,O=A\\, B,C=SE");
+  Subject(Forge.S(Forge.Pair("550403", Forge.Text8(12, " #a+b\"c\\<d>;e "))), "CN=\\ #a\\+b\\\"c\\\\\\<d\\>\\;e\\ "); Subject(Forge.S(Forge.Pair("550403", Forge.Text8(12, "#"))), "CN=\\#");
+  Subject(Forge.S(Forge.Pair("550403", Forge.T(12, Forge.Hex("610A0062")))), "CN=a\\0A\\00b"); Subject(Forge.S(Forge.Pair("550403", Forge.Text8(12, "a\u{202E}b\u{200B}\u{9B}"))), "CN=a\\E2\\80\\AEb\\E2\\80\\8B\\C2\\9B");
+  Subject(Forge.S(Forge.Pair("550403", Forge.Text8(12, "\u{D6}st"))), "CN=\u{D6}st"); Subject(Forge.S(Forge.Pair("550403", Forge.T(20, Forge.Hex("D67374")))), "CN=\u{D6}st");
+  Subject(Forge.S(Forge.Pair("550403", Forge.T(30, Forge.Hex("00D600730074")))), "CN=\u{D6}st"); Subject(Forge.S(Forge.Pair("550403", Forge.T(28, Forge.Hex("0001F600")))), "CN=\u{1F600}");
+  Subject(Forge.S(Forge.Pair("550403", Forge.T(12, Forge.Hex("C3")))), "CN=#0C01C3"); Subject(Forge.S(Forge.Pair("550403", Forge.T(30, Forge.Hex("D800")))), "CN=#1E02D800");
+  Subject(Forge.S(Forge.Pair("550403", Forge.T(30, Forge.Hex("00D6AA")))), "CN=#1E0300D6AA"); Subject(Forge.S(Forge.Pair("550403", Forge.T(19, Forge.Hex("E9")))), "CN=#1301E9");
+  Subject(Forge.S(Forge.Pair("2A0304", Forge.Text8(12, "x"))), "1.2.3.4=#0C0178"); Subject(Forge.S(Forge.Pair("883703", Forge.Text8(12, "x"))), "2.999.3=#0C0178")
+END Contents;
+
+PROCEDURE Told;
+VAR s: Forge.Spec; chain, roots, empty: Certificates.List; options, plain: Certificates.Options; report: Certificates.Report; errorAt, status: INTEGER; c: Certificates.Certificate; long: STRING;
+
+  PROCEDURE Says(chain, roots: Certificates.List; options: Certificates.Options; want: INTEGER; text: STRING);
+  VAR report: Certificates.Report;
+  BEGIN
+    ASSERT(Certificates.VerifyWith(chain, roots, options, report) = want); ASSERT(report.status = want); ASSERT(Certificates.Explain(report) = text)
+  END Says;
+BEGIN
+  Forge.Authority(s, "Root", 100, "Root", 100); ASSERT(Certificates.Read(Forge.Issue(s), roots, errorAt) = Certificates.Ok);
+  Forge.Leaf(s); s.names := Forge.DNS("*.example.org"); ASSERT(Certificates.Read(Forge.Issue(s), chain, errorAt) = Certificates.Ok);
+  ASSERT(Certificates.Explain(report) = "Nothing was verified.");
+  options.host := "www.example.org"; options.now := Now;
+  Says(chain, roots, options, Certificates.Ok, "The certificate of CN=Leaf is valid for www.example.org until 2027-01-01T00:00:00Z.");
+  options.host := "www.example.com"; Says(chain, roots, options, Certificates.WrongHost, "The certificate for *.example.org is not valid for www.example.com.");
+  options.host := "www.example.org"; options.now := Now + 400*Forge.Day;
+  Says(chain, roots, options, Certificates.Expired, "The certificate of CN=Leaf expired at 2027-01-01T00:00:00Z, and it is 2027-02-06T00:00:00Z.");
+  Says(chain, empty, options, Certificates.UnknownIssuer, "The certificate of CN=Leaf was issued by CN=Root, which is neither trusted nor in the chain.");
+  Says(empty, roots, options, Certificates.NoCertificate, "The chain is empty.");
+
+  (* The host is always checked for a server, and never for a client. *)
+  options.now := Now; options.host := ""; Says(chain, roots, options, Certificates.InvalidHost, "The name of the host is missing.");
+  options.host := "a\u{202E}b"; Says(chain, roots, options, Certificates.InvalidHost, "a\\E2\\80\\AEb is not a well-formed host name or address.");
+  options.purpose := Certificates.Client; ASSERT(Certificates.VerifyWith(chain, roots, options, report) = Certificates.InvalidHost); ASSERT(report.errorAt = -1);
+  options.host := ""; Says(chain, roots, options, Certificates.WrongPurpose, "The certificate of CN=Leaf must not be used for a client.");
+  options.purpose := Certificates.EmailProtection; ASSERT(Certificates.VerifyWith(chain, roots, options, report) = Certificates.InvalidHost);
+  ASSERT(Certificates.Verify(chain, roots, "", Now) = Certificates.InvalidHost);
+  Certificates.Defaults(plain); ASSERT((plain.host = "") & (plain.purpose = Certificates.Server) & (ABS(plain.now - Certificates.Now()) < 60) & (plain.now > Forge.Start - 30*Forge.Day));
+
+  (* Names of any length and content stay short. *)
+  long := "x\u{1B}[2J"; WHILE LEN(long) < 5000 DO long := long + long END;
+  Forge.Leaf(s); s.subject := long; s.names := Forge.DNS("a.example") + (Forge.DNS("b.example") + (Forge.IP("C0000207") + (Forge.DNS("c.example") + Forge.DNS("d.example"))));
+  ASSERT(Certificates.Read(Forge.Issue(s), chain, errorAt) = Certificates.Ok); options.purpose := Certificates.Server; options.host := "e.example";
+  Says(chain, roots, options, Certificates.WrongHost, "The certificate for a.example, b.example, 192.0.2.7 and 2 more is not valid for e.example.");
+  options.host := "a.example"; ASSERT(Certificates.VerifyWith(chain, roots, options, report) = Certificates.Ok);
+  ASSERT((LEN(Certificates.Explain(report)) < 250) & ~Text.Contains(Certificates.Explain(report), "\u{1B}") & Text.Contains(Certificates.Explain(report), "..."));
+  ASSERT((Certificates.Count(report.path) = 2) & Certificates.Get(report.path, 1, c) & (c.subject = "CN=Root"))
+END Told;
+
+PROCEDURE Hosts;
+VAR chain, roots: Certificates.List; errorAt, i: INTEGER; label, name: STRING;
+
+  PROCEDURE Is(chain, roots: Certificates.List; host: STRING; valid: BOOLEAN);
+  BEGIN ASSERT((Certificates.Verify(chain, roots, host, Now) = Certificates.InvalidHost) = ~valid) END Is;
+BEGIN
+  ASSERT(Certificates.Read(Usual(), chain, errorAt) = Certificates.Ok); roots := chain;
+  Is(chain, roots, "a", TRUE); Is(chain, roots, "a_b.example", TRUE); Is(chain, roots, "1.example", TRUE); Is(chain, roots, "a.1b", TRUE); Is(chain, roots, "a--b.example", TRUE); Is(chain, roots, "a.example.", TRUE);
+  Is(chain, roots, ".", FALSE); Is(chain, roots, ".a", FALSE); Is(chain, roots, "a..b", FALSE); Is(chain, roots, "a..", FALSE); Is(chain, roots, "-a.b", FALSE); Is(chain, roots, "a-.b", FALSE);
+  Is(chain, roots, "a.b-", FALSE); Is(chain, roots, "a.b-.", FALSE); Is(chain, roots, "a b", FALSE); Is(chain, roots, "*.example.org", FALSE); Is(chain, roots, "a:443", FALSE); Is(chain, roots, "https://a", FALSE);
+  Is(chain, roots, "1.2.3", FALSE); Is(chain, roots, "256.1.1.1", FALSE); Is(chain, roots, "[::1]", FALSE); Is(chain, roots, "::1", TRUE); Is(chain, roots, "b\u{FC}cher.example", FALSE); Is(chain, roots, "www.example.org\u{0}", FALSE);
+  FOR i := 1 TO 63 DO label := label + "a" END;
+  Is(chain, roots, label, TRUE); Is(chain, roots, label + "a", FALSE);
+  name := label + ("." + (label + ("." + (label + "."))));                       (* 192 *)
+  ASSERT(Text.Substr(label, 0, 61, label)); Is(chain, roots, name + label, TRUE); Is(chain, roots, name + (label + "."), TRUE);
+  Is(chain, roots, name + (label + "a"), FALSE); Is(chain, roots, name + (label + "a."), FALSE)
+END Hosts;
+
+PROCEDURE Descriptions;
+VAR i, j: INTEGER;
+BEGIN
+  FOR i := 0 TO Certificates.TooMuchWork DO
+    ASSERT(Certificates.Describe(i) # Certificates.Describe(-1));
+    FOR j := 0 TO i - 1 DO ASSERT(Certificates.Describe(i) # Certificates.Describe(j)) END
+  END;
+  ASSERT(Certificates.Describe(Certificates.TooMuchWork + 1) = Certificates.Describe(-1));
+  ASSERT(Certificates.FormatTime(0) = "1970-01-01T00:00:00Z"); ASSERT(Certificates.FormatTime(-1) = "1969-12-31T23:59:59Z");
+  ASSERT(Certificates.FormatTime(951782400) = "2000-02-29T00:00:00Z"); ASSERT(Certificates.FormatTime(253402300800) = "9999-12-31T23:59:59Z");
+  ASSERT(Certificates.FormatTime(-9000000000000000000) = "0000-01-01T00:00:00Z")
+END Descriptions;
+
+PROCEDURE main(): INTEGER;
+VAR s: Forge.Spec; errorAt: INTEGER; none: Certificates.List;
+BEGIN
+  Forge.Leaf(s); s.subject := "Kept"; ASSERT(Certificates.Read(Forge.Issue(s), kept, errorAt) = Certificates.Ok);
+  Files1; Extensions; Fields; Contents; Told; Hosts; Descriptions;
+  Forge.Forget; kept := none;
+  RETURN 0
+END main;
+END Main.

@@ -1,0 +1,34 @@
+MODULE Main;
+(* Check files from the command line: main CHAIN ROOTS HOST *)
+IMPORT Certificates := TLS.Certificates, IO, IO.Console, Process, Text;
+
+PROCEDURE Load(argument: INTEGER; VAR list: Certificates.List): BOOLEAN;
+VAR path: STRING; status, errorAt: INTEGER;
+BEGIN
+  ASSERT(Process.Argument(argument, path) = Process.Ok);
+  status := Certificates.LoadFile(path, list, errorAt);
+  IF status # Certificates.Ok THEN
+    ASSERT(Console.PrintLine(path + (": " + (Certificates.Describe(status) + (" At " + Text.FromInt(errorAt))))) = IO.Ok)
+  END;
+  RETURN status = Certificates.Ok
+END Load;
+
+PROCEDURE main(): INTEGER;
+VAR chain, roots: Certificates.List; options: Certificates.Options; report: Certificates.Report;
+    certificate: Certificates.Certificate; result, i: INTEGER;
+BEGIN
+  result := 2;
+  IF Process.ArgumentCount() < 3 THEN ASSERT(Console.PrintLine("Give three arguments: CHAIN ROOTS HOST") = IO.Ok)
+  ELSIF Load(0, chain) & Load(1, roots) THEN
+    Certificates.Defaults(options);
+    ASSERT(Process.Argument(2, options.host) = Process.Ok);
+    result := Certificates.VerifyWith(chain, roots, options, report);
+    ASSERT(Console.PrintLine(Certificates.Explain(report)) = IO.Ok);
+    FOR i := 0 TO Certificates.Count(report.path) - 1 DO
+      ASSERT(Certificates.Get(report.path, i, certificate));
+      ASSERT(Console.PrintLine(Text.FromInt(i) + ("  " + (certificate.subject + (", until " + Certificates.FormatTime(certificate.notAfter))))) = IO.Ok)
+    END
+  END;
+  RETURN result
+END main;
+END Main.

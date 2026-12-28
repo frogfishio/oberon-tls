@@ -1,0 +1,17 @@
+MODULE TLS.Internal.Places;
+
+(* For tests/stream, in place of the module of this name in src: the test says which files are looked at. Until it does, they are
+   the same as there. *)
+TYPE Paths* = ARRAY 4 OF STRING;
+
+VAR others: Paths; moved: BOOLEAN;
+
+PROCEDURE Get*(VAR paths: Paths);
+BEGIN
+  paths[0] := "/etc/ssl/cert.pem"; paths[1] := "/etc/ssl/certs/ca-certificates.crt"; paths[2] := "/etc/pki/tls/certs/ca-bundle.crt"; paths[3] := "/etc/ssl/ca-bundle.pem";
+  IF moved THEN paths := others END
+END Get;
+
+PROCEDURE LookIn*(paths: Paths);
+BEGIN others := paths; moved := TRUE END LookIn;
+END TLS.Internal.Places.

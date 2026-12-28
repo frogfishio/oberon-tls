@@ -1,0 +1,195 @@
+MODULE Main;
+(* TLS.Stream against `openssl s_server` on this machine, and nowhere else. Arguments: the openssl program. *)
+IMPORT Bytes, Stream := TLS.Stream, Session := TLS.Session, Certificates := TLS.Certificates, Managed := Bytes.Managed, Server, TCP := Net.TCP, IP := Net.IP, E := Host.Events, NS := Net.Status,
+  Children := Process.Children, Ed25519 := Crypto.Ed25519, KeyFiles := Crypto.Keys, IO, Text, Time;
+
+CONST Token = 3;
+
+VAR options: Stream.Options; page: STRING; server: Children.Child;
+
+PROCEDURE Due(millis: INTEGER; VAR due: Time.Instant);
+VAR clock: Time.Clock; now: Time.Instant; delay: Time.Duration;
+BEGIN Time.Now(clock, now); ASSERT(Time.Milliseconds(millis, delay)); ASSERT(Time.Deadline(now, delay, due)) END Due;
+
+(* The server needs a moment to start. *)
+PROCEDURE Connect(VAR s: Stream.Stream; port: INTEGER; o: Stream.Options; due: Time.Instant; VAR report: Stream.Report): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  REPEAT status := Stream.Connect(s, "127.0.0.1", port, o, due, report); IF status = Stream.NotConnected THEN Server.Pause(50) END UNTIL status # Stream.NotConnected;
+  RETURN status
+END Connect;
+
+PROCEDURE Fill(VAR block: ARRAY OF BYTE; data: BYTES; at: INTEGER; VAR count: INTEGER);
+VAR part: Bytes.Range;
+BEGIN
+  count := LEN(data) - at; IF count > LEN(block) THEN count := LEN(block) END; part.start := at; part.count := count;
+  ASSERT(Managed.CopyFrom(data, part, block, 0))
+END Fill;
+
+(* Write request and read until the end, both at once, through Await. *)
+PROCEDURE Talk(VAR s: Stream.Stream; request: BYTES; due: Time.Instant; VAR reply: BYTES): INTEGER;
+VAR events: E.Handle; block: ARRAY 5000 OF BYTE; at, n, count, status, interest, code: INTEGER; part: BYTES;
+BEGIN
+  ASSERT(NS.FromHost(E.Create(events)) = IO.Ok); code := Stream.Watch(events, s, Stream.Both, Token); ASSERT((code = IO.Ok) OR (code = Stream.DataWaiting)); at := 0; reply := part;
+  REPEAT
+    interest := Stream.Readable;
+    IF at < LEN(request) THEN
+      Fill(block, request, at, count); code := Stream.WriteSome(s, block, 0, count, n); ASSERT((code = IO.Ok) OR (code = IO.WouldBlock)); INC(at, n); interest := Stream.Both
+    END;
+    status := Stream.ReadSome(s, block, 0, LEN(block), n);
+    IF n > 0 THEN ASSERT(Managed.Freeze(block, n, part) = Managed.Ok); reply := reply + part END;
+    IF status = IO.WouldBlock THEN status := Stream.Await(events, s, interest, Token, due) END
+  UNTIL status # IO.Ok;
+  code := E.Close(events);
+  RETURN status
+END Talk;
+
+PROCEDURE Text8(data: BYTES): STRING;
+VAR text: STRING; errorAt: INTEGER;
+BEGIN IF Text.Decode(data, text, errorAt) # 0 THEN text := "" END; RETURN text END Text8;
+
+PROCEDURE Pages;
+VAR s: Stream.Stream; port, i: INTEGER; due: Time.Instant; report: Stream.Report; reply: BYTES; o: Stream.Options; key: STRING;
+BEGIN
+  FOR i := 0 TO 2 DO
+    IF i = 0 THEN key := "ed25519" ELSIF i = 1 THEN key := "rsa" ELSE key := "p256" END;
+    Server.Start(server, key, "-WWW -alpn http/1.1", "", port); Due(60000, due); o := options; o.protocols := "h2,http/1.1";
+    ASSERT(Connect(s, port, o, due, report) = IO.Ok); ASSERT(Stream.IsProtected(s) & (Stream.Protocol(s) = "http/1.1"));
+    ASSERT(Talk(s, BYTES("GET /big.txt HTTP/1.0\r\n\r\n"::bytes), due, reply) = IO.End); ASSERT(Text.EndsWith(Text8(reply), page)); ASSERT(Stream.Close(s) = IO.Ok); Server.Wait(server)
+  END;
+  Server.Start(server, "ed25519", "-WWW", "", port); Due(60000, due); o := options; ASSERT(Certificates.LoadFile("p256.pem", o.roots, i) = Certificates.Ok);
+  ASSERT((Connect(s, port, o, due, report) = Stream.NotSecure) & (report.reason = Session.NotTrusted) & (report.trust = Certificates.UnknownIssuer)); Server.Say("  " + report.text); Server.Wait(server);
+  Server.Start(server, "ed25519", "-WWW -tls1_2", "", port); Due(60000, due);
+  ASSERT((Connect(s, port, options, due, report) = Stream.NotSecure) & (report.reason = Session.OldProtocol)); Server.Say("  " + report.text); Server.Wait(server)
+END Pages;
+
+(* The same server, known by its key instead of its certificate, and one with another key. *)
+PROCEDURE Pinned;
+VAR s: Stream.Stream; port, status: INTEGER; due: Time.Instant; report: Stream.Report; reply: BYTES; none: Stream.Options; certificate: Certificates.Certificate; key: Ed25519.PublicKey;
+
+  PROCEDURE Meet(name: STRING): INTEGER;
+  VAR events: E.Handle; code: INTEGER;
+  BEGIN
+    Server.Start(server, name, "-WWW", "", port); Due(60000, due);
+    REPEAT status := Stream.ConnectPlain(s, "127.0.0.1", port, due, report); IF status = Stream.NotConnected THEN Server.Pause(50) END UNTIL status # Stream.NotConnected;
+    ASSERT(Stream.SecurePinned(s, key, "", none, 0) = IO.Ok); ASSERT(NS.FromHost(E.Create(events)) = IO.Ok); code := Stream.Watch(events, s, Stream.Readable, Token); status := Stream.Finish(s);
+    WHILE status = IO.WouldBlock DO ASSERT(Stream.Await(events, s, Stream.Readable, Token, due) = IO.Ok); status := Stream.Finish(s) END;
+    code := E.Close(events);
+    RETURN status
+  END Meet;
+BEGIN
+  Server.Start(server, "ed25519", "-WWW", "", port); Due(60000, due); ASSERT(Connect(s, port, options, due, report) = IO.Ok); ASSERT(Stream.Peer(s, certificate)); ASSERT(Stream.Close(s) = IO.Ok); Server.Wait(server);
+  ASSERT(KeyFiles.ReadEd25519Bytes(certificate.publicKey, key) = KeyFiles.Ok);
+  ASSERT(Meet("ed25519") = IO.Ok); ASSERT(Talk(s, BYTES("GET /big.txt HTTP/1.0\r\n\r\n"::bytes), due, reply) = IO.End); ASSERT(Text.EndsWith(Text8(reply), page)); ASSERT(Stream.Close(s) = IO.Ok); Server.Wait(server);
+  ASSERT((Meet("p256") = Stream.NotSecure) & (Stream.Reason(s) = Session.WrongKey)); ASSERT(Stream.Close(s) = IO.Ok); Server.Wait(server)
+END Pinned;
+
+(* As the README has it: write, ShutdownWrite until it is Ok, Close. Nothing is read, and the server must have everything. *)
+PROCEDURE Upload;
+VAR s: Stream.Stream; events: E.Handle; port, at, count, n, code: INTEGER; due: Time.Instant; report: Stream.Report; data: BYTES; block: ARRAY 16384 OF BYTE;
+BEGIN
+  data := Text.Encode(page + page); Server.Start(server, "ed25519", "-quiet", "sleep 6", port); Due(60000, due); ASSERT(Connect(s, port, options, due, report) = IO.Ok);
+  ASSERT(NS.FromHost(E.Create(events)) = IO.Ok); code := Stream.Watch(events, s, Stream.Writable, Token); at := 0;
+  WHILE at < LEN(data) DO
+    Fill(block, data, at, count); code := Stream.WriteSome(s, block, 0, count, n); INC(at, n);
+    IF code = IO.WouldBlock THEN code := Stream.Await(events, s, Stream.Writable, Token, due) END; ASSERT(code = IO.Ok)
+  END;
+  code := Stream.ShutdownWrite(s);
+  WHILE code = IO.WouldBlock DO code := Stream.Await(events, s, Stream.Writable, Token, due); IF code = IO.Ok THEN code := Stream.ShutdownWrite(s) END END;
+  ASSERT((code = IO.Ok) & ~Stream.Unsent(s)); code := E.Close(events); ASSERT(Stream.Close(s) = IO.Ok); Server.Wait(server);
+  ASSERT(Text.EndsWith(Server.Load("server.txt"), page + page))
+END Upload;
+
+(* The loop of examples/page against a server that sends faster than it is read. It has 200 MB, so that a loop which does not look at the clock comes to the end of them
+   and fails here, and does not run for ever. *)
+PROCEDURE Unbounded;
+VAR s: Stream.Stream; events: E.Handle; clock: Time.Clock; start, due: Time.Instant; passed: Time.Duration; page: BYTES; code: INTEGER;
+
+  PROCEDURE Answer(millis, MaxPage: INTEGER; VAR page: BYTES): INTEGER;
+  VAR data: ARRAY 4096 OF BYTE; part: BYTES; port, status, n: INTEGER; report: Stream.Report;
+  BEGIN
+    Server.Start(server, "ed25519", "-quiet", "yes 2>/dev/null | head -c 200000000", port); Due(60000, due); ASSERT(Connect(s, port, options, due, report) = IO.Ok); page := part;
+    ASSERT(NS.FromHost(E.Create(events)) = IO.Ok); status := Stream.Watch(events, s, Stream.Readable, Token); ASSERT((status = IO.Ok) OR (status = Stream.DataWaiting));
+    Time.Now(clock, start); Due(millis, due); status := IO.Ok;
+    WHILE (status = IO.Ok) & (LEN(page) <= MaxPage) DO
+      status := Stream.Await(events, s, Stream.Readable, Token, due);
+      IF status = IO.Ok THEN
+        status := Stream.ReadSome(s, data, 0, LEN(data), n);
+        IF n > 0 THEN ASSERT(Managed.Freeze(data, n, part) = Managed.Ok); page := page + part END;
+        IF status = IO.WouldBlock THEN status := IO.Ok END
+      END
+    END;
+    ASSERT(Time.Since(clock, start, passed)); Server.Say("  " + (Text.FromInt(Time.InMilliseconds(passed)) + (" ms, " + (Text.FromInt(LEN(page)) + " bytes"))));
+    n := E.Close(events); n := Stream.Close(s); Server.Wait(server);
+    RETURN status
+  END Answer;
+BEGIN
+  code := Answer(1000, 1000000000, page); ASSERT(code = Stream.TimedOut); ASSERT(Time.InMilliseconds(passed) >= 1000); ASSERT((LEN(page) > 0) & (LEN(page) < 200000000));
+  code := Answer(60000, 1000000, page); ASSERT(code = IO.Ok); ASSERT((LEN(page) > 1000000) & (LEN(page) <= 1000000 + 4096))
+END Unbounded;
+
+(* A mail server that allows STARTTLS: this program speaks for it until then, and s_server from then on. *)
+PROCEDURE Mail;
+VAR s: Stream.Stream; near, far: TCP.Stream; listener: TCP.Listener; end: IP.Endpoint; port, own, code, n, i, turns: INTEGER; due: Time.Instant; report: Stream.Report; block: ARRAY 5000 OF BYTE;
+    said, got: STRING; up, down: ARRAY 20000 OF BYTE; upAt, upHave, downAt, downHave: INTEGER; asked: BOOLEAN;
+
+  PROCEDURE Put(VAR to: TCP.Stream; line: STRING);
+  VAR block: ARRAY 100 OF BYTE; n, count: INTEGER;
+  BEGIN Fill(block, Text.Encode(line), 0, count); ASSERT((TCP.WriteSome(to, block, 0, count, n) = IO.Ok) & (n = count)) END Put;
+
+  PROCEDURE Get(VAR from: TCP.Stream; line: STRING);
+  VAR block: ARRAY 100 OF BYTE; n, code, tries: INTEGER; part: BYTES;
+  BEGIN
+    tries := 0; REPEAT code := TCP.ReadSome(from, block, 0, 100, n); IF n = 0 THEN Server.Pause(5) END; INC(tries) UNTIL (n > 0) OR (tries = 1000);
+    ASSERT(Managed.Freeze(block, n, part) = Managed.Ok); ASSERT(Text8(part) = line)
+  END Get;
+
+  PROCEDURE Say(VAR s: Stream.Stream; line: STRING);
+  VAR block: ARRAY 100 OF BYTE; n, count: INTEGER;
+  BEGIN Fill(block, Text.Encode(line), 0, count); ASSERT((Stream.WriteSome(s, block, 0, count, n) = IO.Ok) & (n = count)) END Say;
+
+  PROCEDURE Hear(VAR s: Stream.Stream; line: STRING);
+  VAR block: ARRAY 100 OF BYTE; n, code, tries: INTEGER; part: BYTES;
+  BEGIN
+    tries := 0; REPEAT code := Stream.ReadSome(s, block, 0, 100, n); IF n = 0 THEN Server.Pause(5) END; INC(tries) UNTIL (n > 0) OR (tries = 1000);
+    ASSERT(Managed.Freeze(block, n, part) = Managed.Ok); ASSERT(Text8(part) = line)
+  END Hear;
+
+  PROCEDURE Carry(VAR from, to: TCP.Stream; VAR block: ARRAY OF BYTE; VAR at, have: INTEGER);
+  VAR n, code: INTEGER;
+  BEGIN
+    IF at = have THEN at := 0; have := 0; code := TCP.ReadSome(from, block, 0, LEN(block), have); IF code = IO.End THEN code := TCP.ShutdownWrite(to) END END;
+    IF at < have THEN code := TCP.WriteSome(to, block, at, have - at, n); INC(at, n) END
+  END Carry;
+BEGIN
+  Server.Start(server, "ed25519", "-crlf", "sleep 3; echo '250 mail.example'; sleep 2; echo Q", port); Server.Pause(500);
+  Server.Local(0, end); ASSERT((TCP.Listen(listener, end, 1) = IO.Ok) & (TCP.Port(listener, own) = IO.Ok)); Due(60000, due);
+  ASSERT(Stream.ConnectPlain(s, "127.0.0.1", own, due, report) = IO.Ok); REPEAT code := TCP.Accept(listener, near); Server.Pause(5) UNTIL code # IO.WouldBlock; ASSERT(code = IO.Ok); code := TCP.CloseListener(listener);
+  Put(near, "220 mail.example ESMTP\r\n"); Hear(s, "220 mail.example ESMTP\r\n"); Say(s, "EHLO client.example\r\n"); Get(near, "EHLO client.example\r\n");
+  Put(near, "250-mail.example\r\n250 STARTTLS\r\n"); Hear(s, "250-mail.example\r\n250 STARTTLS\r\n"); Say(s, "STARTTLS\r\n"); Get(near, "STARTTLS\r\n"); Put(near, "220 go ahead\r\n"); Hear(s, "220 go ahead\r\n");
+  ASSERT(Stream.Secure(s, "www.example.org", options, 0) = IO.Ok);
+  Server.Local(port, end); turns := 0;
+  REPEAT
+    code := TCP.Connect(far, end); IF code = IO.WouldBlock THEN Server.Pause(100); code := TCP.Finish(far) END;
+    IF code # IO.Ok THEN n := TCP.Close(far); Server.Pause(100) END; INC(turns)
+  UNTIL (code = IO.Ok) OR (turns = 100);
+  ASSERT(code = IO.Ok); upAt := 0; upHave := 0; downAt := 0; downHave := 0; asked := FALSE; turns := 0;
+  REPEAT
+    Carry(near, far, up, upAt, upHave); Carry(far, near, down, downAt, downHave); Server.Pause(2); INC(turns);
+    code := Stream.Finish(s); ASSERT((code = IO.Ok) OR (code = IO.WouldBlock) OR (code = IO.Truncated));
+    IF (code = IO.Ok) & ~asked THEN ASSERT(Stream.IsProtected(s)); Say(s, "EHLO again.example\r\n"); asked := TRUE END;
+    code := Stream.ReadSome(s, block, 0, LEN(block), n); FOR i := 0 TO n - 1 DO got := got + STR(CHR(block[i])) END
+  UNTIL (code # IO.Ok) & (code # IO.WouldBlock) OR (turns = 10000);
+  ASSERT(got = "250 mail.example\r\n"); code := Stream.Close(s); n := TCP.Close(near); n := TCP.Close(far); Server.Wait(server);
+  said := Server.Load("server.txt"); ASSERT(Text.Contains(said, "EHLO again.example") & ~Text.Contains(said, "client.example"))
+END Mail;
+
+PROCEDURE main(): INTEGER;
+VAR none: Stream.Options; i: INTEGER;
+BEGIN
+  Server.Prepare(options.roots); FOR i := 1 TO 2000 DO page := page + "The quick brown fox jumps over the lazy dog, and nobody counts it.\n" END; Server.Save("big.txt", page);
+  Server.Say("pages"); Pages; Server.Say("pinned"); Pinned; Server.Say("upload"); Upload; Server.Say("unbounded"); Unbounded; Server.Say("mail"); Mail;
+  options := none;
+  RETURN 0
+END main;
+END Main.

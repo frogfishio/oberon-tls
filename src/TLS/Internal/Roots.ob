@@ -1,0 +1,86 @@
+MODULE TLS.Internal.Roots;
+
+(* Private to this package. The certificates that the system trusts. *)
+IMPORT Bytes, IO, IO.Files, Text, Certificates := TLS.Certificates, Session := TLS.Session, PEM := TLS.Internal.PEM, P := TLS.Internal.Paths, Places := TLS.Internal.Places;
+
+TYPE
+  Report* = RECORD
+    file*: STRING;                        (* the one that was used, or that cannot be used. Empty if none is there *)
+    leftOut*: INTEGER;                    (* certificates in it that cannot be read *)
+    text*: STRING                         (* one sentence, if there is something to say *)
+  END;
+
+VAR
+  kept: Certificates.List; from: Places.Paths; about: Report;     (* what was read, and from where *)
+
+(* Every certificate of a PEM file that can be read, in the order of the file. full: there are more than a list takes. *)
+PROCEDURE Collect(data: BYTES; VAR list: Certificates.List; VAR leftOut: INTEGER; VAR full: BOOLEAN);
+VAR r: PEM.Reader; der: BYTES; rest: Bytes.Range; longer: Certificates.List; status: INTEGER; done: BOOLEAN;
+BEGIN
+  leftOut := 0; full := FALSE; done := FALSE;
+  WHILE ~done DO
+    status := PEM.Next(r, data, der);
+    IF (status = Certificates.Ok) & (LEN(der) = 0) THEN done := TRUE
+    ELSIF (status = Certificates.Ok) & (P.Count(list) = P.MaxCertificates) THEN full := TRUE; done := TRUE
+    ELSE
+      IF status = Certificates.Ok THEN
+        longer := list; rest.start := 0; rest.count := LEN(der); status := P.Append(longer, der, rest);
+        IF (status = Certificates.Ok) & (rest.count > 0) THEN status := Certificates.Syntax END
+      END;
+      IF status = Certificates.Ok THEN list := longer ELSE INC(leftOut) END
+    END
+  END
+END Collect;
+
+PROCEDURE Several(count: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF count = 1 THEN text := "1 certificate" ELSE text := Text.FromInt(count) + " certificates" END;
+  RETURN text
+END Several;
+
+(* The certificates in the first of these files that is there. A file that is there but cannot be used ends the search:
+   whoever changed it must not get the trust of another one without a word. Session.Ok, NoRoots if there is no file, or
+   BadRoots. list is unchanged unless the result is Ok. A certificate that cannot be read is left out and counted. *)
+PROCEDURE From*(paths: ARRAY OF STRING; VAR list: Certificates.List; VAR report: Report): INTEGER;
+VAR fresh: Report; found: Certificates.List; data: BYTES; file: Files.Report; why, all: STRING; i, result: INTEGER; full: BOOLEAN;
+BEGIN
+  report := fresh; result := Session.NoRoots; i := 0;
+  WHILE (result = Session.NoRoots) & (i < LEN(paths)) DO
+    IF Files.ReadAll(paths[i], Certificates.MaxFile, data, file) = IO.Ok THEN
+      report.file := paths[i]; Collect(data, found, report.leftOut, full);
+      IF full THEN why := "holds more than " + Several(P.MaxCertificates)
+      ELSIF Certificates.Count(found) > 0 THEN result := Session.Ok
+      ELSIF report.leftOut = 0 THEN why := "holds no certificate"
+      ELSE why := "holds no certificate that can be read, only " + (Text.FromInt(report.leftOut) + " damaged") END
+    ELSIF file.reason # Files.Missing THEN
+      report.file := paths[i];
+      IF file.reason = Files.Denied THEN why := "may not be read by this program"
+      ELSIF file.reason = Files.IsDirectory THEN why := "is a folder"
+      ELSIF file.reason = Files.TooLarge THEN why := "has more than " + (Text.FromInt(Certificates.MaxFile) + " bytes")
+      ELSE why := "cannot be read" END
+    END;
+    IF why # "" THEN result := Session.BadRoots END;
+    IF all # "" THEN all := all + ", " END; all := all + paths[i]; INC(i)
+  END;
+  IF result = Session.Ok THEN
+    list := found;
+    IF report.leftOut = 1 THEN report.text := "1 certificate in " + (report.file + " cannot be read and was left out.")
+    ELSIF report.leftOut > 1 THEN report.text := Several(report.leftOut) + (" in " + (report.file + " cannot be read and were left out.")) END
+  ELSIF result = Session.BadRoots THEN report.text := "The file of certificates that this system trusts cannot be used: " + (report.file + (" " + (why + ".")))
+  ELSE report.text := "This system has no file of trusted certificates. None of these is there: " + (all + ".") END;
+  RETURN result
+END From;
+
+(* The file of the system. Once it could be used, it is kept until the program ends. *)
+PROCEDURE System*(VAR list: Certificates.List; VAR report: Report): INTEGER;
+VAR paths: Places.Paths; none: Certificates.List; result, i: INTEGER;
+BEGIN
+  result := Session.Ok; Places.Get(paths);
+  FOR i := 0 TO LEN(paths) - 1 DO IF paths[i] # from[i] THEN kept := none END END;
+  IF Certificates.Count(kept) = 0 THEN from := paths; result := From(paths, kept, about) END;
+  IF result = Session.Ok THEN list := kept END;
+  report := about;
+  RETURN result
+END System;
+END TLS.Internal.Roots.

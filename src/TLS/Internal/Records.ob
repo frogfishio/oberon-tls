@@ -1,0 +1,117 @@
+MODULE TLS.Internal.Records;
+
+(* Private to this package. Protects and opens single records: RFC 8446, section 5.2. Heap-free. *)
+IMPORT SYSTEM, Bytes, G := Crypto.ExplicitNonce.AESGCM, C := Crypto.ExplicitNonce.ChaCha20Poly1305, S := TLS.Internal.Schedule;
+
+CONST
+  AES128* = 1301H; AES256* = 1302H; ChaCha* = 1303H;
+  Head* = 5; Tag* = 16; MaxText* = 16384; MaxPayload* = MaxText + 256;   (* LIMITS.md#fixed-by-the-standard *)
+  MaxRecords* = 16777216;                 (* under one key: section 5.5 allows AES-GCM some more. LIMITS.md#records-with-one-key *)
+  Gone = -1;
+  Switch* = 20; Alert* = 21; Handshake* = 22; Data* = 23;
+
+TYPE
+  (* One direction. The number of the next record makes the nonce, so a copy of a cipher must never be used. *)
+  Cipher* = RECORD
+    suite*: INTEGER;                      (* 0: records are not protected yet. Gone: the key was wiped *)
+    sequence*: INTEGER;
+    iv: ARRAY 12 OF BYTE; aes: G.Key; chacha: C.Key   (* LIMITS.md#fixed-by-the-standard *)
+  END;
+
+(* Through a pointer every single byte would pay for the check that its record still lives. As a parameter the array pays once. *)
+PROCEDURE Copy*(source: ARRAY OF BYTE; at, count: INTEGER; VAR target: ARRAY OF BYTE; start: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO count - 1 DO target[start + i] := source[at + i] END END Copy;
+
+PROCEDURE HashSize*(suite: INTEGER): INTEGER;
+VAR size: INTEGER;
+BEGIN IF suite = AES256 THEN size := 48 ELSE size := 32 END; RETURN size END HashSize;
+
+PROCEDURE Clear(VAR c: Cipher);
+BEGIN SYSTEM.WIPE(c.iv); G.WipeKey(c.aes); C.WipeKey(c.chacha); c.sequence := 0 END Clear;
+
+(* This direction is over. It never gets another key, and it never goes back to records without protection. *)
+PROCEDURE Wipe*(VAR c: Cipher);
+BEGIN Clear(c); c.suite := Gone END Wipe;
+
+(* Protect with the keys of this traffic secret from now on. *)
+PROCEDURE Load*(VAR c: Cipher; suite: INTEGER; secret: S.Secret);
+VAR key: ARRAY 32 OF BYTE; part: Bytes.Range; size: INTEGER;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN
+  ASSERT(c.suite # Gone); Clear(c); c.suite := suite; size := HashSize(suite); part.start := 0;
+  IF suite = AES128 THEN part.count := 16 ELSE part.count := 32 END;   (* LIMITS.md#fixed-by-the-standard *)
+  S.Expand(size, secret, "key"::bytes, secret, 0, key, part.count);
+  S.Expand(size, secret, "iv"::bytes, secret, 0, c.iv, 12);
+  IF suite = ChaCha THEN ASSERT(C.LoadKeyRange(c.chacha, key, part) = C.Ok) ELSE ASSERT(G.LoadKeyRange(c.aes, key, part) = G.Ok) END;
+  SYSTEM.WIPE(key)
+END Load;
+
+PROCEDURE Nonce(VAR c: Cipher; VAR nonce: ARRAY OF BYTE);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO 11 DO nonce[i] := c.iv[i] END;   (* LIMITS.md#fixed-by-the-standard *)
+  FOR i := 0 TO 7 DO nonce[4 + i] := ORD(BITS(nonce[4 + i]) / BITS(ASR(c.sequence, 56 - 8*i) MOD 256)) END;   (* LIMITS.md#fixed-by-the-standard *)
+  INC(c.sequence)
+END Nonce;
+
+PROCEDURE PutHead(VAR data: ARRAY OF BYTE; at, kind, count: INTEGER);
+BEGIN
+  data[at] := kind; data[at + 1] := 3; data[at + 2] := 3; data[at + 3] := count DIV 256; data[at + 4] := count MOD 256
+END PutHead;
+
+(* Make a record of the count bytes that stand Head bytes after at. The number of bytes of the record. *)
+PROCEDURE Seal*(VAR c: Cipher; VAR data: ARRAY OF BYTE; at, count, kind: INTEGER): INTEGER;
+VAR gs: G.State; gn: G.Nonce; gt: G.Tag; cs: C.State; cn: C.Nonce; ct: C.Tag; head, text: Bytes.Range; i, size: INTEGER;
+BEGIN
+  ASSERT(c.suite # Gone); size := Head + count;
+  IF c.suite = 0 THEN PutHead(data, at, kind, count)
+  ELSE
+    data[at + size] := kind; INC(size);
+    head.start := at; head.count := Head; text.start := at + Head; text.count := count + 1;
+    PutHead(data, at, Data, text.count + Tag);
+    IF c.suite = ChaCha THEN
+      Nonce(c, cn);
+      ASSERT((C.Open(cs, c.chacha, cn) = C.Ok) & (C.AssociateRange(cs, data, head) = C.Ok) & (C.Encrypt(cs, data, text, ct) = C.Ok));
+      FOR i := 0 TO Tag - 1 DO data[at + size + i] := ct[i] END; SYSTEM.WIPE(cn)
+    ELSE
+      Nonce(c, gn);
+      ASSERT((G.Open(gs, c.aes, gn) = G.Ok) & (G.AssociateRange(gs, data, head) = G.Ok) & (G.Encrypt(gs, data, text, gt) = G.Ok));
+      FOR i := 0 TO Tag - 1 DO data[at + size + i] := gt[i] END; SYSTEM.WIPE(gn)
+    END;
+    INC(size, Tag)
+  END;
+  RETURN size
+END Seal;
+
+(* Find the last byte of text that is not zero: it is the kind, and the zeros after it are padding. Every byte
+   is looked at in the same way, so that the time does not tell the length. kind is 0 if there is none. *)
+PROCEDURE Unpad*(data: ARRAY OF BYTE; VAR text: Bytes.Range; VAR kind: INTEGER);
+VAR i, value, some, last: INTEGER;
+BEGIN
+  last := 0; kind := 0;
+  FOR i := 0 TO text.count - 1 DO
+    value := data[text.start + i]; some := ASR(value + 255, 8);   (* 1, or 0 for a zero *)
+    INC(last, some*(i - last)); INC(kind, some*(value - kind))
+  END;
+  text.count := last
+END Unpad;
+
+(* Open the record at 0 whose payload has count bytes, more than Tag. FALSE if it is not what the other side sent as
+   its next record. Then data stays as it was, but the number of the record is used up, so nothing can follow. *)
+PROCEDURE Open*(VAR c: Cipher; VAR data: ARRAY OF BYTE; count: INTEGER; VAR kind: INTEGER; VAR text: Bytes.Range): BOOLEAN;
+VAR gs: G.State; gn: G.Nonce; gt: G.Tag; cs: C.State; cn: C.Nonce; ct: C.Tag; head: Bytes.Range; i: INTEGER; right: BOOLEAN;
+BEGIN
+  ASSERT(c.suite > 0); head.start := 0; head.count := Head; text.start := Head; text.count := count - Tag;
+  IF c.suite = ChaCha THEN
+    Nonce(c, cn); FOR i := 0 TO Tag - 1 DO ct[i] := data[Head + text.count + i] END;
+    ASSERT((C.Open(cs, c.chacha, cn) = C.Ok) & (C.AssociateRange(cs, data, head) = C.Ok));
+    right := C.Decrypt(cs, data, text, ct) = C.Ok; SYSTEM.WIPE(cn)
+  ELSE
+    Nonce(c, gn); FOR i := 0 TO Tag - 1 DO gt[i] := data[Head + text.count + i] END;
+    ASSERT((G.Open(gs, c.aes, gn) = G.Ok) & (G.AssociateRange(gs, data, head) = G.Ok));
+    right := G.Decrypt(gs, data, text, gt) = G.Ok; SYSTEM.WIPE(gn)
+  END;
+  IF right THEN Unpad(data, text, kind) END;
+  RETURN right
+END Open;
+END TLS.Internal.Records.

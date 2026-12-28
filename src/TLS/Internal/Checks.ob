@@ -1,0 +1,114 @@
+MODULE TLS.Internal.Checks;
+
+(* Private to this package. Is a chain of certificates right, in steps of at most one signature, and what is said about it.
+   TLS.Certificates does all steps at once, and TLS.Session one after the other. *)
+IMPORT Bytes, Text, DER := TLS.Internal.DER, F := TLS.Internal.Fields, N := TLS.Internal.Names, P := TLS.Internal.Paths, Times := TLS.Internal.Times;
+
+TYPE
+  Check* = RECORD
+    search: P.Search; host: STRING;
+    over: BOOLEAN;
+    status*, errorAt*: INTEGER; path*: P.List; sentence*: STRING     (* once it is over *)
+  END;
+
+(* Shorter than any screen, whatever a certificate says. *)
+PROCEDURE Shown(text: STRING): STRING;
+BEGIN RETURN N.Show(text, 120) END Shown;   (* LIMITS.md#text-for-people *)
+
+(* A certificate in a sentence: by its subject, or by its first alternative name. *)
+PROCEDURE Title(data: BYTES; f: F.Fields): STRING;
+VAR rest, part: Bytes.Range; tag: INTEGER; text: STRING;
+BEGIN
+  text := N.Directory(data, f.subject);
+  IF (text = "") & (f.nameCount > 0) THEN
+    rest := f.names; ASSERT(F.TakeGeneral(data, rest, FALSE, tag, part)); text := N.General(data, tag, part)
+  END;
+  IF text = "" THEN text := "number " + N.Serial(data, f.serial) END;
+  RETURN Shown(text)
+END Title;
+
+(* The hosts of a certificate: a.example, b.example, c.example and 5 more. *)
+PROCEDURE Hosts(data: BYTES; f: F.Fields): STRING;
+VAR rest, part: Bytes.Range; tag, count: INTEGER; text: STRING;
+BEGIN
+  rest := f.names; count := 0;
+  WHILE rest.count > 0 DO
+    ASSERT(F.TakeGeneral(data, rest, FALSE, tag, part));
+    IF (tag = F.DNS) OR (tag = F.IP) THEN
+      INC(count);
+      IF count <= 3 THEN   (* LIMITS.md#text-for-people *)
+        IF count > 1 THEN text := text + ", " END;
+        text := text + Shown(N.General(data, tag, part))
+      END
+    END
+  END;
+  IF count > 3 THEN text := text + (" and " + (Text.FromInt(count - 3) + " more")) END;   (* LIMITS.md#text-for-people *)
+  RETURN text
+END Hosts;
+
+(* What came out of a search, in one sentence. *)
+PROCEDURE Sentence(s: P.Search; host: STRING): STRING;
+VAR text, it, issuer, use, hosts: STRING; data: BYTES; f: F.Fields; i, until: INTEGER;
+BEGIN
+  data := P.DataOf(s, s.fault); f := s.fault.fields;
+  IF s.fault.trusted THEN it := "The trusted certificate of " ELSE it := "The certificate of " END;
+  it := it + Title(data, f); issuer := Shown(N.Directory(data, f.issuer));
+  IF s.purpose = F.Server THEN use := "for " + Shown(host) ELSE use := "for a client" END;
+  IF s.status = P.Ok THEN
+    until := f.notAfter;
+    FOR i := 0 TO s.length - 1 DO IF s.path[i].fields.notAfter < until THEN until := s.path[i].fields.notAfter END END;
+    text := it + (" is valid " + (use + (" until " + (Times.Format(until) + "."))))
+  ELSIF s.status = P.Expired THEN text := it + (" expired at " + (Times.Format(f.notAfter) + (", and it is " + (Times.Format(s.now) + "."))))
+  ELSIF s.status = P.NotYetValid THEN text := it + (" is not valid before " + (Times.Format(f.notBefore) + (", and it is " + (Times.Format(s.now) + "."))))
+  ELSIF s.status = P.WrongHost THEN
+    hosts := Hosts(data, f);
+    IF hosts = "" THEN text := it + (" names no host, so it is not valid " + (use + "."))
+    ELSE text := "The certificate for " + (hosts + (" is not valid " + (use + "."))) END
+  ELSIF s.status = P.WrongPurpose THEN
+    IF s.purpose = F.Server THEN text := it + " must not be used for a server." ELSE text := it + " must not be used for a client." END
+  ELSIF s.status = P.UnknownExtension THEN text := it + (" demands the extension " + (Shown(N.Dotted(data, f.demand)) + ", which is not supported."))
+  ELSIF s.status = P.NotAuthority THEN text := it + " was used to issue another one, but it is not an authority."
+  ELSIF s.status = P.PathTooLong THEN text := it + (" cannot be used, because there are more authorities below it than it allows, or than the " + (Text.FromInt(P.MaxPath) + " certificates of a path that this library follows."))
+  ELSIF s.status = P.NameNotAllowed THEN text := it + " does not allow all the names in a certificate below it."
+  ELSIF s.status = P.Unsupported THEN text := it + " has a kind of key or signature that is not supported."
+  ELSIF s.status = P.WeakKey THEN text := it + (" has an RSA key of " + (Text.FromInt(f.keyBits) + " bits, and at least 2048 are needed."))
+  ELSIF s.status = P.InvalidKey THEN text := it + " has a key that is malformed or unsafe."
+  ELSIF s.status = P.WeakAlgorithm THEN text := it + " is signed with MD5 or SHA-1, which are broken."
+  ELSIF s.status = P.WrongAlgorithm THEN text := it + " names two different signature algorithms."
+  ELSIF s.status = P.NotAuthentic THEN text := it + (" has a signature that is not from " + (issuer + "."))
+  ELSIF s.status = P.UnknownIssuer THEN
+    IF DER.Same(data, f.subject, data, f.issuer) THEN text := it + " was issued by itself and is not among the trusted ones."
+    ELSE text := it + (" was issued by " + (issuer + ", which is neither trusted nor in the chain.")) END
+  ELSE text := it + (" leads to too many ways to try. This library gives up after " + (Text.FromInt(P.MaxSignatures) + " signatures, or as much other work. The search was not finished. If an authority has several certificates of one name, remove the old ones. Look for certificates that are out of date, too.")) END;
+  RETURN text
+END Sentence;
+
+(* It is over before a single certificate was looked at. *)
+PROCEDURE Refuse(VAR c: Check; status: INTEGER; sentence: STRING);
+BEGIN c.over := TRUE; c.status := status; c.sentence := sentence END Refuse;
+
+(* host is for purpose F.Server only, and needed there. *)
+PROCEDURE Begin*(VAR c: Check; chain, roots: P.List; host: STRING; purpose, now: INTEGER);
+VAR name: N.Host; none: P.List; ok: BOOLEAN;
+BEGIN
+  c.over := FALSE; c.errorAt := -1; c.host := host; c.path := none; c.sentence := "";
+  IF purpose = F.Server THEN ok := N.ReadHost(host, name) ELSE ok := (purpose = F.Client) & (host = "") END;
+  IF ~ok THEN
+    IF purpose # F.Server THEN Refuse(c, P.InvalidHost, "A client has no host name to check, but one was given, or the purpose is neither Server nor Client.")
+    ELSIF host = "" THEN Refuse(c, P.InvalidHost, "The name of the host is missing.")
+    ELSE Refuse(c, P.InvalidHost, Shown(host) + " is not a well-formed host name or address.") END
+  ELSIF P.Count(chain) = 0 THEN Refuse(c, P.NoCertificate, "The chain is empty.")
+  ELSE P.Begin(c.search, chain, roots, name, now, purpose) END
+END Begin;
+
+(* Do some more, with at most one signature. TRUE once it is over. *)
+PROCEDURE Advance*(VAR c: Check): BOOLEAN;
+BEGIN
+  IF ~c.over & P.Advance(c.search) THEN
+    c.over := TRUE; c.status := c.search.status;
+    IF c.status = P.Ok THEN P.PathOf(c.search, c.path) ELSIF ~c.search.fault.trusted THEN c.errorAt := c.search.fault.at END;
+    c.sentence := Sentence(c.search, c.host)
+  END;
+  RETURN c.over
+END Advance;
+END TLS.Internal.Checks.

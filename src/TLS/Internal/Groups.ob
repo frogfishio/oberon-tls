@@ -1,0 +1,96 @@
+MODULE TLS.Internal.Groups;
+
+(* Private to this package. The one place that knows how two sides agree on a secret. A new group is a new
+   branch here and one more entry in Offered.
+
+   The first hello carries two shares: the hybrid one, whose secret holds as long as ML-KEM or X25519 does, and X25519 alone,
+   so that a server without ML-KEM needs no further round trip. *)
+IMPORT SYSTEM, X := Crypto.Core.X25519, E := Crypto.Core.ECDH, Q := Crypto.Core.X25519MLKEM768, Bytes, Managed := Bytes.Managed, W := TLS.Internal.Wire;
+
+CONST
+  X25519* = 1DH; P256* = 17H; Hybrid* = 11ECH;
+  Count* = 3;   (* LIMITS.md#fixed-by-the-standard *)
+  Point = 65;                             (* bytes of a public key on P-256. LIMITS.md#fixed-by-the-standard *)
+
+TYPE
+  (* The private keys for the shares of one hello, at most one for each group. *)
+  Keys* = RECORD x: X.PrivateKey; e: E.PrivateKey; q: Q.PrivateKey; hasX, hasE, hasQ: BOOLEAN END;
+  Shared* = Q.Secret;                     (* the longest; the others leave the rest alone *)
+
+(* The groups that a server may ask for, by preference. *)
+PROCEDURE Offered*(index: INTEGER): INTEGER;
+VAR group: INTEGER;
+BEGIN
+  ASSERT((index >= 0) & (index < Count));
+  IF index = 0 THEN group := Hybrid ELSIF index = 1 THEN group := X25519 ELSE group := P256 END;
+  RETURN group
+END Offered;
+
+PROCEDURE IsOffered*(group: INTEGER): BOOLEAN;
+VAR i: INTEGER; found: BOOLEAN;
+BEGIN
+  found := FALSE; FOR i := 0 TO Count - 1 DO found := found OR (Offered(i) = group) END;
+  RETURN found
+END IsOffered;
+
+(* Has the hello a share for this group? *)
+PROCEDURE Has*(k: Keys; group: INTEGER): BOOLEAN;
+BEGIN RETURN (group = Hybrid) & k.hasQ OR (group = X25519) & k.hasX OR (group = P256) & k.hasE END Has;
+
+PROCEDURE Wipe*(VAR k: Keys);
+BEGIN X.Wipe(k.x); E.Wipe(k.e); Q.Wipe(k.q); k.hasX := FALSE; k.hasE := FALSE; k.hasQ := FALSE END Wipe;
+
+(* A new key for the group alone, in place of all others. FALSE, and none, if the system gives no random numbers. *)
+PROCEDURE Generate*(VAR k: Keys; group: INTEGER): BOOLEAN;
+BEGIN
+  ASSERT(IsOffered(group)); Wipe(k);
+  IF group = Hybrid THEN k.hasQ := Q.Generate(k.q) = Q.Ok
+  ELSIF group = X25519 THEN k.hasX := X.Generate(k.x) = X.Ok
+  ELSE k.hasE := E.Generate(E.P256, k.e) = E.Ok END;
+  RETURN Has(k, group)
+END Generate;
+
+(* The keys of the first hello. FALSE, and none, if the system gives no random numbers. *)
+PROCEDURE Start*(VAR k: Keys): BOOLEAN;
+BEGIN
+  Wipe(k); k.hasQ := Q.Generate(k.q) = Q.Ok; k.hasX := X.Generate(k.x) = X.Ok;
+  IF ~(k.hasQ & k.hasX) THEN Wipe(k) END;
+  RETURN k.hasQ
+END Start;
+
+PROCEDURE PutPublic*(k: Keys; group: INTEGER; VAR w: W.Writer);
+VAR x: X.PublicKey; e: E.PublicKey; q: Q.PublicKey; short: ARRAY X.Size OF BYTE; long: ARRAY Point OF BYTE; both: ARRAY Q.PublicSize OF BYTE;
+BEGIN
+  IF group = Hybrid THEN ASSERT((Q.PublicOf(k.q, q) = Q.Ok) & (Q.ExportPublic(q, both) = Q.Ok)); W.PutArray(w, both)
+  ELSIF group = X25519 THEN ASSERT((X.PublicOf(k.x, x) = X.Ok) & (X.ExportPublic(x, short) = X.Ok)); W.PutArray(w, short)
+  ELSE ASSERT((E.PublicOf(k.e, e) = E.Ok) & (E.ExportPublic(e, long) = E.Ok)); W.PutArray(w, long) END
+END PutPublic;
+
+(* The first count bytes of shared, from what the other side sent for a group that the keys have. FALSE if that is not proper.
+   In the hybrid group a damaged part for ML-KEM gives TRUE and another secret, and the first record after it does not open. *)
+PROCEDURE Agree*(k: Keys; group: INTEGER; data: BYTES; part: Bytes.Range; VAR shared: Shared; VAR count: INTEGER): BOOLEAN;
+VAR x: X.PublicKey; e: E.PublicKey; short: ARRAY X.Size OF BYTE; long: ARRAY Point OF BYTE; both: ARRAY Q.CiphertextSize OF BYTE;
+    secret: X.Secret; other: E.Secret256; i: INTEGER; ok: BOOLEAN;
+BEGIN
+  ASSERT(Has(k, group)); count := 32;
+  IF group = Hybrid THEN
+    ok := part.count = Q.CiphertextSize; count := Q.SecretSize;
+    IF ok THEN ASSERT(Managed.CopyFrom(data, part, both, 0)); ok := Q.Decapsulate(k.q, both, shared) = Q.Ok END
+  ELSIF group = X25519 THEN
+    ok := part.count = X.Size;
+    IF ok THEN
+      ASSERT(Managed.CopyFrom(data, part, short, 0)); ok := (X.ImportPublic(short, x) = X.Ok) & (X.Agree(k.x, x, secret) = X.Ok)
+    END;
+    IF ok THEN FOR i := 0 TO 31 DO shared[i] := secret[i] END END   (* LIMITS.md#fixed-by-the-standard *)
+  ELSE
+    ok := part.count = Point;
+    IF ok THEN
+      (* ImportPublic takes only points on the curve. *)
+      ASSERT(Managed.CopyFrom(data, part, long, 0)); ok := (E.ImportPublic(long, e) = E.Ok) & (E.Agree(k.e, e, other) = E.Ok)
+    END;
+    IF ok THEN FOR i := 0 TO 31 DO shared[i] := other[i] END END   (* LIMITS.md#fixed-by-the-standard *)
+  END;
+  SYSTEM.WIPE(secret); SYSTEM.WIPE(other);
+  RETURN ok
+END Agree;
+END TLS.Internal.Groups.

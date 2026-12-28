@@ -1,0 +1,422 @@
+(** X.509 certificates of RFC 5280. Read a list from PEM or DER, look at what it says, and
+   check whether a server or a client is who it claims to be:
+
+     status := Certificates.LoadFile("server.pem", chain, errorAt);
+     status := Certificates.LoadFile("roots.pem", roots, errorAt);
+     status := Certificates.Verify(chain, roots, "www.example.org", Certificates.Now());
+
+   REVOCATION IS NOT CHECKED: a certificate that its issuer has called back is accepted until it expires.
+
+   Use the constants by their names. `oberon doc` shows them without their numbers; those of the limits are in the README. *)
+MODULE TLS.Certificates;
+IMPORT Bytes, IO, IO.Files, Text, DER := TLS.Internal.DER, F := TLS.Internal.Fields, N := TLS.Internal.Names,
+  P := TLS.Internal.Paths, C := TLS.Internal.Checks, PEM := TLS.Internal.PEM, Times := TLS.Internal.Times;
+
+CONST
+  (** Done. After Verify: the certificate is right for this host, or this client, at this time, and leads to one of
+      roots. *)
+  Ok* = P.Ok;
+
+  (* Reading. *)
+  (** Not a well-formed certificate or PEM file. errorAt tells where it begins. *)
+  Syntax* = P.Syntax;
+  (** The data ends in the middle of a certificate. *)
+  Truncated* = P.Truncated;
+  (** Over MaxBytes, MaxNames, MaxCertificates or MaxFile. A limit of this library: the certificate can be right all
+      the same. *)
+  TooLarge* = P.TooLarge;
+  (** There is none in the data, or the chain is empty. *)
+  NoCertificate* = P.NoCertificate;
+  (** There is no file with this name. *)
+  FileMissing* = P.FileMissing;
+  (** The file is there but cannot be read. *)
+  CannotRead* = P.CannotRead;
+
+  (* Verifying. When several things are wrong, the one that is furthest down is reported if
+     nothing else is possible: Expired always means that everything else is right. *)
+  (** The host is missing or malformed, or one was given for a client. Give the bare name or address, without port
+      and brackets. *)
+  InvalidHost* = P.InvalidHost;
+  (** A certificate of the path is too old. All else is right, or something worse would have been reported. *)
+  Expired* = P.Expired;
+  (** The time of a certificate of the path has not begun. All else is right. Often the clock is wrong. *)
+  NotYetValid* = P.NotYetValid;
+  (** The certificate is for others. It does lead to one of roots. *)
+  WrongHost* = P.WrongHost;
+  (** The certificate, or an authority of the path, is not for servers, or not for clients. *)
+  WrongPurpose* = P.WrongPurpose;
+  (** It demands something that this library does not do. *)
+  UnknownExtension* = P.UnknownExtension;
+  (** It was issued by one that must not issue certificates. *)
+  NotAuthority* = P.NotAuthority;
+  (** Over MaxPath, or more authorities between than one of them allows. *)
+  PathTooLong* = P.PathTooLong;
+  (** An authority must not issue for this name. *)
+  NameNotAllowed* = P.NameNotAllowed;
+  (** A kind of key or signature that is not supported. *)
+  Unsupported* = P.Unsupported;
+  (** RSA below 2048 bits. *)
+  WeakKey* = P.WeakKey;
+  (** The key is malformed or unsafe, such as RSA with the exponent 3. *)
+  InvalidKey* = P.InvalidKey;
+  (** Signed with MD5 or SHA-1, which are broken. *)
+  WeakAlgorithm* = P.WeakAlgorithm;
+  (** The two places of a certificate that name the signature algorithm differ. *)
+  WrongAlgorithm* = P.WrongAlgorithm;
+  (** A signature is wrong. *)
+  NotAuthentic* = P.NotAuthentic;
+  (** Nothing leads to a trusted certificate. Often the server left out a certificate between. *)
+  UnknownIssuer* = P.UnknownIssuer;
+  (** This library gave up after MaxSignatures signatures, or as much other work. The search was
+      not finished. Remove certificates that you no longer need from the chain and from roots, above all those of the
+      same name, and look for certificates that are out of date, too. *)
+  TooMuchWork* = P.TooMuchWork;
+
+  (* Limits. *)
+  (** A limit: bytes of one certificate as DER. *)
+  MaxBytes* = F.MaxBytes;
+  (** A limit: alternative names in one certificate, and as many name constraints. *)
+  MaxNames* = F.MaxNames;
+  (** A limit: certificates in one List. *)
+  MaxCertificates* = P.MaxCertificates;
+  (** A limit: certificates in one path, with the first and the trusted one. *)
+  MaxPath* = P.MaxPath;
+  (** A limit: signatures that one Verify checks. *)
+  MaxSignatures* = P.MaxSignatures;
+  (** A limit: bytes that LoadFile reads. A wrong path can lead to a file that would fill the memory. *)
+  MaxFile* = 16777216;   (* LIMITS.md#bytes-of-a-file *)
+
+  (* What a certificate is for. Elements of purposes, and the first two for Options. *)
+  (** What a certificate is for, as an element of Certificate.purposes and in Options.purpose: to prove who a server
+      is. *)
+  Server* = F.Server;
+  (** As Server: to prove who a client is. *)
+  Client* = F.Client;
+  (** An element of Certificate.purposes, to look at only: Verify checks Server and Client. *)
+  CodeSigning* = F.CodeSigning;
+  (** As CodeSigning. *)
+  EmailProtection* = F.EmailProtection;
+  (** As CodeSigning. *)
+  TimeStamping* = F.TimeStamping;
+  (** As CodeSigning: for answers about revoked certificates. *)
+  StatusSigning* = F.StatusSigning;
+  (** As CodeSigning. It does not stand for Server or Client here. *)
+  AnyPurpose* = F.AnyPurpose;
+  (** As CodeSigning: one that this library does not know. *)
+  OtherPurpose* = F.OtherPurpose;
+
+  (* What its key may do. Elements of keyUsage. *)
+  (** What the key of a certificate may do, as an element of Certificate.keyUsage. A server or client of TLS 1.3
+      needs it. *)
+  DigitalSignature* = F.DigitalSignature;
+  (** As DigitalSignature. *)
+  ContentCommitment* = F.ContentCommitment;
+  (** As DigitalSignature. *)
+  KeyEncipherment* = F.KeyEncipherment;
+  (** As DigitalSignature. *)
+  DataEncipherment* = F.DataEncipherment;
+  (** As DigitalSignature. *)
+  KeyAgreement* = F.KeyAgreement;
+  (** As DigitalSignature: an authority needs it to issue certificates. *)
+  CertificateSigning* = F.CertificateSigning;
+  (** As DigitalSignature: for lists of revoked certificates. *)
+  ListSigning* = F.ListSigning;
+  (** As DigitalSignature. *)
+  EncipherOnly* = F.EncipherOnly;
+  (** As DigitalSignature. *)
+  DecipherOnly* = F.DecipherOnly;
+
+  (* Kinds of key. *)
+  (** A kind of key, in Certificate.keyKind: one that this library does not support. No path goes through it. *)
+  UnknownKey* = F.UnknownKey;
+  (** A kind of key: RSA with 2048 to 8192 bits. *)
+  RSA* = F.RSA;
+  (** A kind of key: ECDSA on the curve P-256. *)
+  P256* = F.P256;
+  (** A kind of key: ECDSA on the curve P-384. *)
+  P384* = F.P384;
+  (** A kind of key. *)
+  Ed25519* = F.Ed25519;
+
+  (* Kinds of name. *)
+  (** A kind of name, in Name.kind: none of those below. *)
+  OtherName* = 0;
+  (** A kind of name: a host, which can begin with an asterisk. *)
+  DNS* = 1;
+  (** A kind of name: a numeric address. In a constraint with the length of its prefix, as 192.0.2.0/24. *)
+  Address* = 2;
+  (** A kind of name: a mail address. *)
+  Email* = 3;
+  (** A kind of name. *)
+  URI* = 4;
+  (** A kind of name, as CN=www.example.org,O=Example. *)
+  Directory* = 5;
+
+TYPE
+  (** Certificates in their order. A plain value, empty in the beginning, with nothing to close.
+      It remembers whether somebody has tried to load something into it, with success or not, and a copy remembers
+      that too. TLS.Stream takes a list that nobody has touched for what the system trusts, and no other: if your
+      own authorities could not be loaded, nobody is trusted. See OwnOnly and Fault. *)
+  List* = P.List;
+
+  (** What a certificate says. LOOKING IS NOT CHECKING: anybody can write anything into one, so believe it only
+      after Verify said Ok.
+      subject and issuer are names by RFC 4514, as CN=www.example.org,O=Example. serial is hexadecimal. notBefore
+      and notAfter are seconds since 1970, which FormatTime writes. keyKind and keyBits tell the kind of key, and
+      publicKey is the key as Crypto.Keys reads it. An authority may issue others, with maxPath authorities between,
+      or -1 for no limit. keyUsage and purposes are restrictions only if hasKeyUsage and hasPurposes are TRUE. names
+      and constraints tell how many GetName and GetConstraint give. der is the certificate itself. *)
+  Certificate* = RECORD
+    subject*, issuer*: STRING;              (* by RFC 4514, as CN=www.example.org,O=Example *)
+    serial*: STRING;                        (* hexadecimal *)
+    notBefore*, notAfter*: INTEGER;         (* seconds since 1970. FormatTime writes them *)
+    keyKind*, keyBits*: INTEGER;
+    publicKey*: BYTES;                      (* as Crypto.Keys reads it *)
+    authority*: BOOLEAN; maxPath*: INTEGER; (* may issue others, with this many authorities between, or -1 *)
+    hasKeyUsage*, hasPurposes*: BOOLEAN;    (* without them there is no restriction *)
+    keyUsage*, purposes*: SET;
+    names*, constraints*: INTEGER;          (* how many GetName and GetConstraint give *)
+    der*: BYTES                             (* the certificate itself *)
+  END;
+
+  (** One name of a certificate: its kind, such as DNS, and its text. *)
+  Name* = RECORD kind*: INTEGER; text*: STRING END;
+  (** A name that an authority may issue for, or if permitted is FALSE, must not. *)
+  Constraint* = RECORD permitted*: BOOLEAN; name*: Name END;
+
+  (** For VerifyWith. host is for the purpose Server only, and needed there: a name or a numeric address. purpose is
+      Server or Client. now is the time in seconds since 1970. *)
+  Options* = RECORD
+    host*: STRING;                          (* for Server only, and needed there *)
+    purpose*: INTEGER;                      (* Server or Client *)
+    now*: INTEGER                           (* seconds since 1970 *)
+  END;
+
+  (** What VerifyWith found. status is its result. errorAt is the place in chain of the certificate that is wrong,
+      or -1. path has, after Ok, the certificates from the first of the chain to the trusted one. After a failure it is
+      a list that nobody has touched, so do not put it into options.roots of TLS.Stream: there it means what the
+      system trusts. Explain says the result as a sentence. *)
+  Report* = RECORD
+    status*: INTEGER;
+    errorAt*: INTEGER;                      (* the place in chain of the certificate that is wrong, otherwise -1 *)
+    path*: List;                            (* for Ok: from the first of the chain to the trusted one *)
+    sentence: STRING
+  END;
+
+(** One sentence for people about a status. After VerifyWith, Explain says more. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF status = Ok THEN text := "The operation succeeded."
+  ELSIF status = Syntax THEN text := "This is not a well-formed certificate."
+  ELSIF status = Truncated THEN text := "The certificate ends early."
+  ELSIF status = TooLarge THEN text := "There are more certificates than this library takes, or one is larger."
+  ELSIF status = NoCertificate THEN text := "There is no certificate."
+  ELSIF status = FileMissing THEN text := "The file does not exist."
+  ELSIF status = CannotRead THEN text := "The file cannot be read."
+  ELSIF status = InvalidHost THEN text := "A server needs a well-formed host name, and a client must have none."
+  ELSIF status = Expired THEN text := "A certificate has expired."
+  ELSIF status = NotYetValid THEN text := "A certificate is not valid yet."
+  ELSIF status = WrongHost THEN text := "The certificate is not valid for this host."
+  ELSIF status = WrongPurpose THEN text := "A certificate is not meant for this purpose."
+  ELSIF status = UnknownExtension THEN text := "A certificate demands something that is not supported."
+  ELSIF status = NotAuthority THEN text := "A certificate was issued by one that is not an authority."
+  ELSIF status = PathTooLong THEN text := "There are more authorities between the certificate and the trusted one than an authority or this library allows."
+  ELSIF status = NameNotAllowed THEN text := "An authority issued a certificate for a name that it must not."
+  ELSIF status = Unsupported THEN text := "The kind of key or signature is not supported."
+  ELSIF status = WeakKey THEN text := "An RSA key has fewer than 2048 bits."
+  ELSIF status = InvalidKey THEN text := "A key is malformed or unsafe."
+  ELSIF status = WeakAlgorithm THEN text := "A certificate is signed with MD5 or SHA-1, which are broken."
+  ELSIF status = WrongAlgorithm THEN text := "A certificate names two different signature algorithms."
+  ELSIF status = NotAuthentic THEN text := "The signature of a certificate is wrong."
+  ELSIF status = UnknownIssuer THEN text := "No trusted certificate stands behind this one."
+  ELSIF status = TooMuchWork THEN text := "The certificates are more work to check than this library does: too many ways to combine them, or too many names. The search was not finished."
+  ELSE text := "The status is not one of this library." END;
+  RETURN text
+END Describe;
+
+(** Put the certificates of data, PEM or DER, behind those of list. If one cannot be read, none is added, errorAt is
+    where it begins, and Fault keeps the status. Otherwise errorAt is -1. *)
+PROCEDURE Add*(data: BYTES; VAR list: List; VAR errorAt: INTEGER): INTEGER;
+VAR all: List; status, at: INTEGER; binary: BOOLEAN;
+
+  PROCEDURE AddDER(VAR all: List; data: BYTES; VAR at: INTEGER): INTEGER;
+  VAR rest: Bytes.Range; status: INTEGER;
+  BEGIN
+    rest.start := 0; rest.count := LEN(data); status := Ok;
+    WHILE (status = Ok) & (rest.count > 0) DO at := rest.start; status := P.Append(all, data, rest) END;
+    RETURN status
+  END AddDER;
+
+  PROCEDURE AddPEM(VAR all: List; data: BYTES; VAR at: INTEGER): INTEGER;
+  VAR r: PEM.Reader; der: BYTES; rest: Bytes.Range; status: INTEGER;
+  BEGIN
+    REPEAT
+      status := PEM.Next(r, data, der); at := r.begin;
+      IF (status = Ok) & (LEN(der) > 0) THEN
+        rest.start := 0; rest.count := LEN(der); status := P.Append(all, der, rest);
+        IF (status = Ok) & (rest.count > 0) THEN status := Syntax END
+      END
+    UNTIL (status # Ok) OR (LEN(der) = 0);
+    RETURN status
+  END AddPEM;
+BEGIN
+  all := list; at := -1; binary := LEN(data) > 1;
+  IF binary THEN binary := (data[0] = DER.Sequence) & (data[1] >= 128) END;
+  IF binary THEN status := AddDER(all, data, at) ELSE status := AddPEM(all, data, at) END;
+  IF status # Ok THEN errorAt := at
+  ELSIF P.Count(all) = P.Count(list) THEN status := NoCertificate; errorAt := -1
+  ELSE list := all; errorAt := -1 END;
+  IF status = Ok THEN P.Mark(list, Ok, "") ELSE P.Mark(list, status, Describe(status)) END;
+  RETURN status
+END Add;
+
+(** Fill list with only the certificates of data, one or many, PEM or DER. Other parts of a PEM file are skipped.
+    If one cannot be read, list keeps what it had, errorAt is where that certificate begins, and Fault keeps the
+    status. A list of authorities that is still empty then trusts nobody. *)
+PROCEDURE Read*(data: BYTES; VAR list: List; VAR errorAt: INTEGER): INTEGER;
+VAR new: List; status: INTEGER;
+BEGIN
+  status := Add(data, new, errorAt);
+  IF status = Ok THEN list := new ELSE P.Mark(list, status, Describe(status)) END;
+  RETURN status
+END Read;
+
+(** Read for a file. Load your own authorities straight into options.roots of TLS.Stream or TLS.Session. If the file
+    is missing or damaged, and there was nothing in the list before, nobody is trusted, whether you look at the
+    status or not, and Explain of the connection names the file and what is wrong.
+    path must be a file. A device such as /dev/zero gives CannotRead, but a named pipe is waited for until somebody
+    writes into it and closes it, and no time limit ends that. *)
+PROCEDURE LoadFile*(path: STRING; VAR list: List; VAR errorAt: INTEGER): INTEGER;
+VAR data: BYTES; report: Files.Report; status: INTEGER;
+BEGIN
+  IF Files.ReadAll(path, MaxFile, data, report) = IO.Ok THEN status := Read(data, list, errorAt)
+  ELSE
+    errorAt := -1;
+    IF report.reason = Files.Missing THEN status := FileMissing ELSIF report.reason = Files.TooLarge THEN status := TooLarge
+    ELSE status := CannotRead END
+  END;
+  IF status # Ok THEN P.Mark(list, status, path + (": " + Describe(status))) END;
+  RETURN status
+END LoadFile;
+
+(** From now on this list stands for your own authorities, also while it is empty: nobody is trusted then, and never
+    the authorities of the system in their place.
+    Add, Read and LoadFile do this by themselves. Call it when your program reads the file itself, or loads nothing
+    because a setting is empty. *)
+PROCEDURE OwnOnly*(VAR list: List);
+BEGIN P.Mark(list, P.Fault(list), P.Why(list)) END OwnOnly;
+
+(** Ok, or the status of the last Add, Read or LoadFile for this list if that failed. So you can also ask later why
+    there is nobody to trust. *)
+PROCEDURE Fault*(list: List): INTEGER;
+BEGIN RETURN P.Fault(list) END Fault;
+
+(** How many certificates the list has. *)
+PROCEDURE Count*(list: List): INTEGER;
+BEGIN RETURN P.Count(list) END Count;
+
+(** The certificate at index, from 0. FALSE when there is none. *)
+PROCEDURE Get*(list: List; index: INTEGER; VAR certificate: Certificate): BOOLEAN;
+VAR f: F.Fields; data: BYTES; ok: BOOLEAN;
+BEGIN
+  ok := (index >= 0) & (index < P.Count(list));
+  IF ok THEN
+    data := P.Data(list); P.Load(list, index, f);
+    certificate.subject := N.Directory(data, f.subject); certificate.issuer := N.Directory(data, f.issuer);
+    certificate.serial := N.Serial(data, f.serial);
+    certificate.notBefore := f.notBefore; certificate.notAfter := f.notAfter;
+    certificate.keyKind := f.keyKind; certificate.keyBits := f.keyBits; certificate.publicKey := DER.Copy(data, f.key);
+    certificate.authority := f.authority; certificate.maxPath := f.maxPath;
+    certificate.hasKeyUsage := f.hasKeyUsage; certificate.hasPurposes := f.hasPurposes;
+    certificate.keyUsage := f.keyUsage; certificate.purposes := f.purposes;
+    certificate.names := f.nameCount; certificate.constraints := f.constraintCount;
+    certificate.der := DER.Copy(data, f.whole)
+  END;
+  RETURN ok
+END Get;
+
+PROCEDURE NameOf(data: BYTES; tag: INTEGER; part: Bytes.Range; VAR name: Name);
+BEGIN
+  IF tag = F.DNS THEN name.kind := DNS ELSIF tag = F.IP THEN name.kind := Address ELSIF tag = F.Email THEN name.kind := Email
+  ELSIF tag = F.URI THEN name.kind := URI ELSIF tag = F.Directory THEN name.kind := Directory ELSE name.kind := OtherName END;
+  name.text := N.General(data, tag, part)
+END NameOf;
+
+PROCEDURE FieldsOf(certificate: Certificate; VAR f: F.Fields): BOOLEAN;
+VAR rest: Bytes.Range;
+BEGIN
+  rest.start := 0; rest.count := LEN(certificate.der);
+  RETURN F.Take(certificate.der, rest, f) = Ok
+END FieldsOf;
+
+(** An alternative name, from 0: the hosts and others that the certificate is for. FALSE when there is none. *)
+PROCEDURE GetName*(certificate: Certificate; index: INTEGER; VAR name: Name): BOOLEAN;
+VAR f: F.Fields; rest, part: Bytes.Range; i, tag: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := FieldsOf(certificate, f) & (index >= 0) & (index < f.nameCount);
+  IF ok THEN
+    rest := f.names;
+    FOR i := 0 TO index DO ASSERT(F.TakeGeneral(certificate.der, rest, FALSE, tag, part)) END;
+    NameOf(certificate.der, tag, part, name)
+  END;
+  RETURN ok
+END GetName;
+
+(** What an authority may issue for, from 0, permitted or excluded. FALSE when there is none. *)
+PROCEDURE GetConstraint*(certificate: Certificate; index: INTEGER; VAR constraint: Constraint): BOOLEAN;
+VAR f: F.Fields; rest, list, part: Bytes.Range; i, tag: INTEGER; ok, permitted: BOOLEAN;
+BEGIN
+  ok := FieldsOf(certificate, f) & (index >= 0) & (index < f.constraintCount);
+  IF ok THEN
+    rest := f.constraints; list.count := 0;
+    FOR i := 0 TO index DO ASSERT(F.TakeConstraint(certificate.der, rest, list, permitted, tag, part)) END;
+    constraint.permitted := permitted; NameOf(certificate.der, tag, part, constraint.name)
+  END;
+  RETURN ok
+END GetConstraint;
+
+(** The time of the system's clock in seconds since 1970. *)
+PROCEDURE Now*(): INTEGER;
+BEGIN RETURN Times.Now() END Now;
+
+(** A time in seconds since 1970 as 2026-12-26T21:30:00Z. *)
+PROCEDURE FormatTime*(seconds: INTEGER): STRING;
+BEGIN RETURN Times.Format(seconds) END FormatTime;
+
+(** For a server at the time of the system's clock. Only the host is missing then. *)
+PROCEDURE Defaults*(VAR options: Options);
+BEGIN options.host := ""; options.purpose := Server; options.now := Now() END Defaults;
+
+(** Check the first certificate of chain. The others may help on the way to one of roots, in any order, and are not
+    trusted. EVERYTHING IN roots IS TRUSTED as it is. report tells the path or the mistake, and Explain says it in a
+    sentence.
+    REVOCATION IS NOT CHECKED. *)
+PROCEDURE VerifyWith*(chain, roots: List; options: Options; VAR report: Report): INTEGER;
+VAR c: C.Check; new: Report;
+BEGIN
+  C.Begin(c, chain, roots, options.host, options.purpose, options.now);
+  REPEAT UNTIL C.Advance(c);
+  new.status := c.status; new.errorAt := c.errorAt; new.path := c.path; new.sentence := c.sentence; report := new;
+  RETURN new.status
+END VerifyWith;
+
+(** Is the first certificate of chain right for a server with this host name or address, at the time now, and does
+    it lead to one of roots? Ok, or what is wrong. VerifyWith tells more. REVOCATION IS NOT CHECKED. *)
+PROCEDURE Verify*(chain, roots: List; host: STRING; now: INTEGER): INTEGER;
+VAR options: Options; report: Report;
+BEGIN
+  options.host := host; options.purpose := Server; options.now := now;
+  RETURN VerifyWith(chain, roots, options, report)
+END Verify;
+
+(** One sentence for people about a report. Text from certificates is shortened in it, and characters that could
+   disturb a screen are written as hexadecimal digits. *)
+PROCEDURE Explain*(report: Report): STRING;
+VAR text: STRING;
+BEGIN
+  text := report.sentence;
+  IF text = "" THEN text := "Nothing was verified." END;
+  RETURN text
+END Explain;
+END TLS.Certificates.

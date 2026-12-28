@@ -1,0 +1,24 @@
+MODULE Main;
+(* The system gives no random numbers: nothing may be sent. Entropy is replaced by the one in tests/host/entropy. *)
+IMPORT Session := TLS.Session, Certificates := TLS.Certificates, Entropy := Crypto.Internal.Entropy, Forge, Peer;
+
+PROCEDURE main(): INTEGER;
+VAR s: Session.Session; options: Session.Options; root: Forge.Spec; errorAt, fail, status, n: INTEGER; p: Peer.Server; wire: ARRAY Session.MaxWire OF BYTE;
+BEGIN
+  Forge.Authority(root, "Root", 100, "Root", 100); ASSERT(Certificates.Read(Forge.Issue(root), options.roots, errorAt) = Certificates.Ok); fail := 0;
+  REPEAT
+    INC(fail); Entropy.Script(fail); status := Session.Open(s, "www.example.org", options, Forge.Start);
+    IF status # Session.Ok THEN
+      ASSERT(status = Session.NoRandom);
+      ASSERT(~Session.Sending(s) & (Session.Drain(s, wire, 0, LEN(wire), n) = Session.Closed) & (n = 0))
+    END
+  UNTIL status = Session.Ok;
+  (* The random, the session, and the keys of both shares each asked once. *)
+  ASSERT(fail = 5); Session.Close(s);
+  (* The second key, for P-256, is made in the middle of the handshake. *)
+  Entropy.Script(0); Peer.Defaults(p); p.retryGroup := 17H; ASSERT(Session.Open(s, "www.example.org", options, Forge.Start) = Session.Ok); Peer.Listen(p, s);
+  Entropy.Script(1); Peer.Feed(p, s, Peer.Make(p, "Q")); Peer.Listen(p, s);
+  ASSERT((Session.Status(s) = Session.NoRandom) & (p.alert = 80) & (p.hellos = 1)); Session.Close(s);
+  RETURN 0
+END main;
+END Main.

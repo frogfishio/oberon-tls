@@ -1,0 +1,13 @@
+MODULE Main;
+(* ShutdownWrite before the session is ready, after every single byte that the server sends. It takes some minutes; tests/session
+   does the same with larger steps. *)
+IMPORT Session := TLS.Session, Certificates := TLS.Certificates, Forge, Stops;
+
+PROCEDURE main(): INTEGER;
+VAR options: Session.Options; root: Forge.Spec; errorAt: INTEGER;
+BEGIN
+  Forge.Authority(root, "Root", 100, "Root", 100); ASSERT(Certificates.Read(Forge.Issue(root), options.roots, errorAt) = Certificates.Ok);
+  Stops.Run(options, Forge.Start + Forge.Day, 1);
+  RETURN 0
+END main;
+END Main.

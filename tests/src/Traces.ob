@@ -1,0 +1,190 @@
+MODULE Traces;
+(* Where in memory do secrets lie that the test knows? It looks for 8 bytes in a row of each, at every place of the stack that a call has
+   used, and at every place of the heap, in what is in use and in what was given back.
+   Reading below the own frame, and what was freed, is outside the language. It works with the heap "arena" of optimized programs, where
+   freed bytes stay as they are, on macOS arm64 and Linux x86-64.
+   What it does not see: registers, copies of the system such as swapped memory, a secret in pieces of less than 8 bytes, and one that is
+   stored in another form than the four of Shape, such as the spread keys of AES. *)
+IMPORT SYSTEM, Console := IO.Console, IO, Text;
+
+CONST
+  (* Kinds of secrets, as elements of a set. *)
+  Handshake* = 0;                         (* not needed once the handshake is over *)
+  Traffic* = 1;
+  Message* = 2;                           (* what both sides say *)
+  All* = {Handshake, Traffic, Message};
+
+  Deep* = 160000;                         (* bytes of stack that are looked at *)
+  HeapSize = 6291456;
+  Most = 64; Long = 64; Mask = 0A5H; Paint = 55H; Shapes = 4; Block = 65536;
+
+TYPE Large = POINTER TO RECORD data: ARRAY HeapSize OF BYTE END; Tiny = POINTER TO RECORD data: ARRAY 16 OF BYTE END;
+
+VAR
+  (* The secrets lie here changed, so that the search does not find them here, or in what it did itself. *)
+  hidden: ARRAY Most OF ARRAY Long OF BYTE; length, kind: ARRAY Most OF INTEGER; names: ARRAY Most OF STRING; many: INTEGER;
+  starts: ARRAY 65536 OF BOOLEAN; ready: BOOLEAN;
+  (* For Move, which a caller uses itself right after the call: a procedure of this module would lie over what the library left. *)
+  raw: ARRAY Deep OF BYTE; low*, to*: INTEGER;
+  piece: ARRAY Block + 8 OF BYTE; pieceAt, first, heap: INTEGER;
+  erasing: BOOLEAN; from: INTEGER;        (* while the heap is searched: where data comes from *)
+  bytes*: INTEGER;                        (* how many were looked at *)
+
+(* SYSTEM reaches only what belongs to the program, so functions of the system do this. *)
+EXTERN "C" PROCEDURE Fill(to: INTEGER; value: INT32; count: INTEGER): INTEGER ["memset"];
+EXTERN "C" PROCEDURE Move*(to, from, count: INTEGER): INTEGER ["memmove"];
+
+(* Where data lies for the system. C gets an open array as the address of its first byte and its length, so this looks for the length as a
+   byte, and finds it at once. *)
+EXTERN "C" PROCEDURE Find(data: ARRAY OF BYTE; count: INTEGER): INTEGER ["memchr"];
+
+PROCEDURE Address(VAR data: ARRAY OF BYTE): INTEGER;
+BEGIN data[0] := LEN(data) MOD 256; RETURN Find(data, 1) END Address;
+
+(* Use the stack once, so that the system gives it to the program. *)
+PROCEDURE Touch(more: INTEGER);
+VAR block: ARRAY 4000 OF BYTE;
+BEGIN IF more > 0 THEN Touch(more - 1) END; SYSTEM.WIPE(block) END Touch;
+
+(* room is a local variable of the main program, above every frame that is looked at. Call this before anything uses the heap: it finds out
+   where the heap begins, and makes it as large as it is going to be. *)
+PROCEDURE Start*(VAR room: ARRAY OF BYTE);
+VAR tiny: Tiny; large: Large; end: INTEGER;
+BEGIN
+  low := Address(room) DIV 16*16 + 16 - Deep; to := Address(raw); pieceAt := Address(piece); Touch(60);
+  NEW(tiny); first := Address(tiny.data); NEW(large); end := Address(large.data) + HeapSize; ASSERT(end > first); heap := end - first; FREE(large); FREE(tiny)
+END Start;
+
+PROCEDURE Forget*;
+BEGIN many := 0; ready := FALSE END Forget;
+
+PROCEDURE Learn*(name: STRING; what: INTEGER; data: BYTES);
+VAR i, j, count: INTEGER; known: BOOLEAN;
+BEGIN
+  count := LEN(data);
+  IF count > 0 THEN
+    ASSERT((count >= 12) & (count <= Long)); known := FALSE;
+    FOR i := 0 TO many - 1 DO
+      IF ~known & (length[i] = count) THEN
+        j := 0; WHILE (j < count) & (ORD(BITS(hidden[i][j]) / BITS(Mask)) = data[j]) DO INC(j) END; known := j = count
+      END
+    END;
+    IF ~known THEN
+      FOR j := 0 TO count - 1 DO hidden[many][j] := ORD(BITS(data[j]) / BITS(Mask)) END;
+      length[many] := count; kind[many] := what; names[many] := name; INC(many); ready := FALSE
+    END
+  END
+END Learn;
+
+(* Byte j of the 8 that begin at byte o of secret i, still changed: as they are; as words of 32 bits, and of 64, that a computer stores the
+   other way round; and 32 bits in the lower half of a word of 64. *)
+PROCEDURE Shape(i, o, shape, j: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN
+  IF shape = 0 THEN value := hidden[i][o + j]
+  ELSIF shape = 1 THEN value := hidden[i][o + j DIV 4*4 + 3 - j MOD 4]
+  ELSIF shape = 2 THEN value := hidden[i][o + 7 - j]
+  ELSIF j < 4 THEN value := hidden[i][o + 3 - j]
+  ELSE value := Mask END;
+  RETURN value
+END Shape;
+
+PROCEDURE Prepare;
+VAR i, o, shape: INTEGER;
+BEGIN
+  FOR i := 0 TO 65535 DO starts[i] := FALSE END;
+  FOR i := 0 TO many - 1 DO
+    o := 0; WHILE o + 8 <= length[i] DO FOR shape := 0 TO Shapes - 1 DO starts[256*Shape(i, o, shape, 0) + Shape(i, o, shape, 1)] := TRUE END; INC(o, 4) END
+  END;
+  ready := TRUE
+END Prepare;
+
+(* Which secret of these kinds begins here, or -1. *)
+PROCEDURE Which(data: ARRAY OF BYTE; at: INTEGER; kinds: SET): INTEGER;
+VAR i, o, shape, j, found: INTEGER;
+BEGIN
+  found := -1;
+  FOR i := 0 TO many - 1 DO
+    IF (found < 0) & (kind[i] IN kinds) THEN
+      o := 0;
+      WHILE (found < 0) & (o + 8 <= length[i]) DO
+        FOR shape := 0 TO Shapes - 1 DO
+          j := 0; WHILE (j < 8) & (ORD(BITS(data[at + j]) / BITS(Mask)) = Shape(i, o, shape, j)) DO INC(j) END; IF j = 8 THEN found := i END
+        END;
+        INC(o, 4)
+      END
+    END
+  END;
+  RETURN found
+END Which;
+
+(* How many places among the first count of data begin a secret. hits counts them for each secret. *)
+PROCEDURE Search(data: ARRAY OF BYTE; count: INTEGER; kinds: SET; VAR hits: ARRAY OF INTEGER);
+VAR at, i: INTEGER;
+BEGIN
+  FOR at := 0 TO count - 1 DO
+    IF starts[256*ORD(BITS(data[at]) / BITS(Mask)) + ORD(BITS(data[at + 1]) / BITS(Mask))] THEN i := Which(data, at, kinds);
+      IF i >= 0 THEN INC(hits[i]); IF erasing THEN ASSERT(Fill(from + at, 0, 8) = from + at) END END
+    END
+  END;
+  INC(bytes, count)
+END Search;
+
+(* TRUE if nothing was found. *)
+PROCEDURE Judge(where: STRING; hits: ARRAY OF INTEGER): BOOLEAN;
+VAR i: INTEGER; clean: BOOLEAN;
+BEGIN
+  clean := TRUE;
+  FOR i := 0 TO many - 1 DO
+    IF hits[i] > 0 THEN clean := FALSE; ASSERT(Console.PrintLine(where + (": " + (names[i] + (", " + (Text.FromInt(hits[i]) + " places"))))) = IO.Ok) END
+  END;
+  RETURN clean
+END Judge;
+
+(* The paint cannot reach the frames of those that paint. Zeros go before it, in two rows of different steps, so that nothing of the test
+   itself is left there. *)
+PROCEDURE Blank(more: INTEGER);
+VAR block: ARRAY 1024 OF BYTE;
+BEGIN IF more > 0 THEN Blank(more - 1) END; SYSTEM.WIPE(block) END Blank;
+
+PROCEDURE Blanker(more: INTEGER);
+VAR block: ARRAY 1000 OF BYTE;
+BEGIN IF more > 0 THEN Blanker(more - 1) END; SYSTEM.WIPE(block) END Blanker;
+
+(* From below the own frame downwards. It calls itself so that no compiler can make it a part of the caller. *)
+PROCEDURE Cover(more: INTEGER);
+VAR here: ARRAY 16 OF BYTE; top: INTEGER;
+BEGIN
+  IF more > 0 THEN Cover(more - 1) ELSE top := Address(here) DIV 16*16 - 256; ASSERT(Fill(low, Paint, top - low) = low) END;
+  SYSTEM.WIPE(here)
+END Cover;
+
+(* Before the call that is looked at. After it: ignored := Traces.Move(Traces.to, Traces.low, Traces.Deep). *)
+PROCEDURE Ready*;
+BEGIN IF ~ready THEN Prepare END; Blank(20); Blanker(20); Cover(1) END Ready;
+
+(* TRUE if the call left no secret of these kinds on the stack. *)
+PROCEDURE StackIsClean*(after: STRING; kinds: SET): BOOLEAN;
+VAR hits: ARRAY Most OF INTEGER;
+BEGIN Search(raw, Deep - 8, kinds, hits); RETURN Judge("stack after " + after, hits) END StackIsClean;
+
+PROCEDURE Heap(kinds: SET; VAR hits: ARRAY OF INTEGER);
+VAR at, count, ignored: INTEGER;
+BEGIN
+  at := 0;
+  WHILE at + 8 < heap DO
+    count := heap - at - 8; IF count > Block THEN count := Block END;
+    ignored := Move(pieceAt, first + at, count + 8); from := first + at; Search(piece, count, kinds, hits); INC(at, count)
+  END
+END Heap;
+
+(* TRUE if the heap holds no secret of these kinds. *)
+PROCEDURE HeapIsClean*(after: STRING; kinds: SET): BOOLEAN;
+VAR hits: ARRAY Most OF INTEGER;
+BEGIN IF ~ready THEN Prepare END; Heap(kinds, hits); RETURN Judge("heap after " + after, hits) END HeapIsClean;
+
+(* Write over every secret on the heap where it lies. For what the test itself has given back, before the library is looked at. *)
+PROCEDURE Erase*;
+VAR hits: ARRAY Most OF INTEGER;
+BEGIN IF ~ready THEN Prepare END; erasing := TRUE; Heap(All, hits); erasing := FALSE END Erase;
+END Traces.

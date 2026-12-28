@@ -1,0 +1,23 @@
+MODULE Crypto.Internal.Entropy;
+
+(* A stand-in for tests that fails when it is told to, and else gives the same numbers after each Script. It replaces the real module in a
+   private copy. The numbers come from a table, so that nothing of them is left where they were made. *)
+CONST Most* = 256; Calls = 16;
+VAR calls*, failAt: INTEGER; table*: ARRAY Calls OF ARRAY Most OF BYTE;
+
+(* Succeed until call number fail, counted from 1. Zero never fails. *)
+PROCEDURE Script*(fail: INTEGER);
+VAR i, k, seed: INTEGER;
+BEGIN
+  calls := 0; failAt := fail; seed := 1;
+  FOR i := 0 TO Calls - 1 DO FOR k := 0 TO Most - 1 DO seed := (seed*1103515245 + 12345) MOD 80000000H; table[i][k] := seed DIV 65536 MOD 255 + 1 END END
+END Script;
+
+(* A failed call writes something too. *)
+PROCEDURE Fetch*(VAR block: ARRAY OF BYTE): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  INC(calls); FOR i := 0 TO LEN(block) - 1 DO block[i] := table[calls MOD Calls][i] END;
+  RETURN calls # failAt
+END Fetch;
+END Crypto.Internal.Entropy.

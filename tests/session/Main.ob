@@ -1,0 +1,580 @@
+MODULE Main;
+(* TLS.Session against Peer, a server that does wrong what a test tells it to. *)
+IMPORT Crypto.Ed25519, Session := TLS.Session, Certificates := TLS.Certificates, Peer, Forge, Stops, Bytes, Managed := Bytes.Managed, IO, IO.Console, Process, Text, Time;
+
+CONST Host = "www.example.org"; Now = Forge.Start + Forge.Day; Good = "HS(ECVF)DN";
+
+VAR options: Session.Options; p: Peer.Server; s: Session.Session; count: INTEGER; only: STRING;
+
+PROCEDURE Prefix(text: STRING; count: INTEGER): STRING;
+VAR part: STRING;
+BEGIN WHILE LEN(part) < count DO part := part + STR(text[LEN(part)]) END; RETURN part END Prefix;
+
+(* Do this part? An argument names the only one that is wanted. *)
+PROCEDURE Wanted(part: STRING): BOOLEAN;
+BEGIN
+  IF (only = "") OR (only = part) THEN ASSERT(Console.PrintLine(part) = IO.Ok) END;
+  RETURN (only = "") OR (only = part)
+END Wanted;
+
+PROCEDURE New;
+BEGIN Session.Close(s); Peer.Defaults(p); ASSERT(Session.Open(s, Host, options, Now) = Session.Ok) END New;
+
+(* Run the script and check how it ends: the status, and the alert that the server got. *)
+PROCEDURE Do(name, script: STRING; want, alert: INTEGER);
+VAR status, n: INTEGER; block: ARRAY 8 OF BYTE;
+BEGIN
+  status := Peer.Play(p, s, script); INC(count);
+  IF (status # want) OR (p.alert # alert) THEN
+    ASSERT(Console.PrintLine(name + (", " + (script + (": status " + (Text.FromInt(status) + (" and not " + (Text.FromInt(want) + (", alert " + (Text.FromInt(p.alert)
+      + (" and not " + (Text.FromInt(alert) + (". " + Session.Explain(s))))))))))))) = IO.Ok)
+  END;
+  ASSERT(status = want); ASSERT(p.alert = alert);
+  IF (want # Session.Again) & (want # Session.Ended) THEN
+    (* A failure stays, whatever is tried. *)
+    ASSERT((Session.Status(s) = want) & ~Session.Ready(s) & ~Session.Sending(s) & (Session.ReadSome(s, block, 0, 8, n) = want) & (n = 0));
+    ASSERT((Session.WriteSome(s, block, 0, 8, n) = want) & (n = 0) & (Session.Supply(s, block, 0, 8, n) = want) & (n = 0));
+    ASSERT((Session.ShutdownWrite(s) = want) & (Session.Cut(s) = want) & (Session.Export(s, "x", block) = want) & ~Session.Sending(s))
+  END
+END Do;
+
+PROCEDURE Right;
+VAR suite, chunk: INTEGER; block: ARRAY 32 OF BYTE; data: ARRAY 20000 OF BYTE; n: INTEGER; certificate: Certificates.Certificate;
+BEGIN
+  FOR suite := 1301H TO 1303H DO
+    FOR chunk := 1 TO 3 DO
+      New; p.suite := suite; p.chunk := chunk*chunk*chunk*chunk; IF chunk = 3 THEN p.chunk := 40000 END;
+      ASSERT(~Session.Ready(s) & (Session.WriteSome(s, data, 0, 4, n) = Session.Again) & (n = 0) & ~Session.Peer(s, certificate) & (Session.Cipher(s) = ""));
+      ASSERT(Session.Export(s, "EXPORTER-test", block) = Session.Again);
+      Do("right", "HS(ECVF)", Session.Again, Peer.None);
+      ASSERT(Session.Ready(s) & p.finished & (p.switches = 1) & (p.host = Text.Encode(Host)) & Session.Peer(s, certificate) & (Session.Trust(s) = Certificates.Ok));
+      ASSERT((Session.Export(s, "EXPORTER-test", block) = Session.Ok) & (BYTES(block) = Peer.Export(p, "EXPORTER-test", 32)));
+      ASSERT((Session.WriteSome(s, data, 0, 20000, n) = Session.Ok) & (n = Session.MaxText) & (Session.WriteSome(s, data, 0, 1, n) = Session.Again) & (n = 0));
+      Do("data", "TDXDT", Session.Again, Peer.None); ASSERT((LEN(p.said) = 16384) & (p.got = Text.Encode("datadata")));
+      (* Each side ends on its own. *)
+      ASSERT(Session.ShutdownWrite(s) = Session.Ok); Do("half", "WD", Session.Again, Peer.None); ASSERT(p.closed & (p.updates = 0));
+      ASSERT((Session.WriteSome(s, data, 0, 1, n) = Session.Closed) & (Session.ShutdownWrite(s) = Session.Ok));
+      Do("end", "N", Session.Ended, Peer.None); ASSERT(Session.Cut(s) = Session.Ended)
+    END
+  END;
+  New; Do("no compatibility", "HECVFD", Session.Again, Peer.None);
+  New; p.piece := 1; Do("one byte in each record", Good, Session.Ended, Peer.None);
+  New; p.piece := 7; Do("seven bytes in each record", Good, Session.Ended, Peer.None);
+  New; p.padding := 300; Do("padding", Good, Session.Ended, Peer.None);
+  (* After the end of the server we can still speak. *)
+  New; Do("after the end", Good, Session.Ended, Peer.None); ASSERT((Session.WriteSome(s, data, 0, 5, n) = Session.Ok) & (n = 5)); Peer.Listen(p, s); ASSERT(LEN(p.said) = 5);
+  ASSERT((Session.Supply(s, data, 0, 100, n) = Session.Ok) & (n = 100) & (Session.ReadSome(s, data, 0, 9, n) = Session.Ended))
+END Right;
+
+(* Every kind of message and record at every point. *)
+PROCEDURE Order;
+CONST Way = "HECVF"; Letters = "QHERCVFKTUWDeSNXA";
+VAR at, i, want, alert: INTEGER; script: STRING; c: CHAR; right: BOOLEAN;
+BEGIN
+  FOR at := 0 TO 5 DO
+    FOR i := 0 TO LEN(Letters) - 1 DO
+      New; c := Letters[i]; script := Prefix(Way, at);
+      want := Session.IllegalMessage; alert := 10;
+      IF c = "Q" THEN p.cookie := Forge.Hex("AB"); right := at = 0
+      ELSIF c = "S" THEN right := at < 5
+      ELSIF c = "X" THEN right := TRUE
+      ELSIF c = "R" THEN right := at = 2
+      ELSIF (c = "T") OR (c = "U") OR (c = "W") OR (c = "D") OR (c = "e") THEN right := at = 5
+      ELSIF c = "N" THEN right := FALSE; alert := Peer.None; IF at = 5 THEN want := Session.Ended ELSE want := Session.Refused END
+      ELSIF c = "A" THEN right := FALSE; alert := Peer.None; IF at = 0 THEN want := Session.NoAgreement ELSE want := Session.Refused END
+      ELSE right := (at < 5) & (Way[at MOD 5] = c) END;
+      IF right THEN want := Session.Again; alert := Peer.None END;
+      Do("order", script + STR(c), want, alert); IF alert # Peer.None THEN ASSERT(p.plain = (at = 0)) END
+    END
+  END;
+  (* Nothing may stand in one record on both sides of a change of keys, and nothing between the parts of a message. *)
+  New; Do("behind ServerHello", "(HE)", Session.IllegalMessage, 10);
+  New; p.cookie := Forge.Hex("AB"); Do("behind HelloRetryRequest", "(QH)", Session.IllegalMessage, 10);
+  New; Do("behind Finished", "H(ECVFT)", Session.IllegalMessage, 10);
+  New; Do("behind KeyUpdate", "HECVF(UT)", Session.IllegalMessage, 10);
+  New; Do("message without Finished", "HECD", Session.IllegalMessage, 10)
+END Order;
+
+(* Begin a message in a record of its own and go on with letter. *)
+PROCEDURE Between;
+CONST Letters = "SDeNXA";
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(Letters) - 1 DO
+    New; p.kind := 22; p.raw := Forge.Hex("080000");
+    IF Letters[i] = "A" THEN Do("inside of a message", "HZA", Session.Refused, Peer.None) ELSE Do("inside of a message", "HZ" + STR(Letters[i]), Session.IllegalMessage, 10) END;
+    IF Letters[i] # "S" THEN
+      New; p.kind := 22; p.raw := Forge.Hex("0400000900");
+      IF Letters[i] = "A" THEN Do("inside of a ticket", "HECVFZA", Session.Refused, Peer.None) ELSE Do("inside of a ticket", "HECVFZ" + STR(Letters[i]), Session.IllegalMessage, 10) END;
+      New; p.kind := 22; p.raw := Forge.Hex("1800");
+      IF Letters[i] = "A" THEN Do("inside of KeyUpdate", "HECVFZA", Session.Refused, Peer.None) ELSE Do("inside of KeyUpdate", "HECVFZ" + STR(Letters[i]), Session.IllegalMessage, 10) END
+    END
+  END
+END Between;
+
+(* Both sides have different secrets, so the first protected record does not open. The server cannot read the alert. *)
+PROCEDURE Apart;
+BEGIN
+  Peer.Listen(p, s); Peer.Feed(p, s, Peer.Make(p, "H"));
+  IF Session.Status(s) # Session.Ok THEN ASSERT(Console.PrintLine("apart: " + Session.Explain(s)) = IO.Ok) END;
+  ASSERT(Session.Status(s) = Session.Ok);
+  Peer.Feed(p, s, Peer.Make(p, "E")); ASSERT(Session.Status(s) = Session.NotAuthentic)
+END Apart;
+
+PROCEDURE Hellos;
+VAR i: INTEGER;
+BEGIN
+  New; p.version := 302H; Do("old version field", "H", Session.IllegalMessage, 47);
+  New; p.version := 304H; Do("new version field", "H", Session.IllegalMessage, 47);
+  New; p.otherSession := TRUE; Do("other session", "H", Session.IllegalMessage, 47);
+  New; p.compression := 1; Do("compression", "H", Session.IllegalMessage, 47);
+  New; p.suite := 1304H; Do("suite not offered", "H", Session.IllegalMessage, 47);
+  New; p.suite := 1300H; Do("suite not offered", "H", Session.IllegalMessage, 47);
+  New; p.group := 17H; Do("group not shared", "H", Session.IllegalMessage, 47);
+  New; p.group := 1DH; Do("X25519", Good, Session.Ended, Peer.None); ASSERT(Session.Group(s) = "x25519");
+  New; ASSERT(Session.Group(s) = ""); Peer.UseHybrid(p); Do("hybrid", Good, Session.Ended, Peer.None); ASSERT(Session.Group(s) = "X25519MLKEM768");
+  New; Peer.UseHybrid(p); p.suite := 1302H; Do("hybrid, SHA-384", Good, Session.Ended, Peer.None);
+  New; Peer.UseHybrid(p); p.cookie := Forge.Hex("AB"); Do("hybrid after a cookie", "Q" + Good, Session.Ended, Peer.None);
+  FOR i := Peer.Short TO Peer.CurveAlone DO
+    New; Peer.UseHybrid(p); p.wrongShare := i;
+    (* The right length in the wrong order cannot be seen in the share. It gives another secret, as FIPS 203 wants it. *)
+    IF i = Peer.Swapped THEN Apart ELSE Do("hybrid, wrong share", "H", Session.IllegalMessage, 47) END
+  END;
+  (* A damaged bit in the half of ML-KEM, and in that of X25519: the share begins at byte 86 of the message. *)
+  New; Peer.UseHybrid(p); p.flip := "H"; p.at := 86 + 500; Apart;
+  New; Peer.UseHybrid(p); p.flip := "H"; p.at := 86 + 1088 + 5; Apart;
+  New; p.group := Peer.Hybrid - 1; Do("a group nobody knows", "H", Session.IllegalMessage, 47);
+  New; p.public := Peer.Zeros(32); Do("zero share", "H", Session.IllegalMessage, 47);
+  New; p.public := Peer.Part(p.public, 0, 31); Do("short share", "H", Session.IllegalMessage, 47);
+  New; p.public := p.public + Forge.Hex("00"); Do("long share", "H", Session.IllegalMessage, 47);
+  New; p.noShare := TRUE; Do("no share", "H", Session.IllegalMessage, 109);
+  New; p.selected := 303H; Do("selected TLS 1.2", "H", Session.IllegalMessage, 47);
+  New; p.selected := 305H; Do("selected TLS 1.4", "H", Session.IllegalMessage, 47);
+  New; p.noVersion := TRUE; Do("only TLS 1.2", "H", Session.OldProtocol, 70);
+  New; p.version := 301H; p.noVersion := TRUE; Do("only TLS 1.0", "H", Session.OldProtocol, 70);
+  FOR i := 0 TO 1 DO
+    New; p.noVersion := TRUE; p.random := Peer.Part(p.random, 0, 24) + (Forge.Hex("444F574E475244") + Forge.Byte(i)); Do("forced down", "H", Session.Downgraded, 47)
+  END;
+  New; p.noVersion := TRUE; p.random := Peer.Part(p.random, 0, 24) + Forge.Hex("444F574E47524402"); Do("not the mark", "H", Session.OldProtocol, 70);
+  New; p.more := Peer.X(43, Forge.Hex("0304")); Do("version twice", "H", Session.IllegalMessage, 47);
+  New; p.more := Peer.X(41, Forge.Hex("0000")); Do("resumed", "H", Session.IllegalMessage, 110);
+  New; p.more := Peer.X(44, Forge.Hex("0001AB")); Do("cookie in ServerHello", "H", Session.IllegalMessage, 110);
+  New; p.more := Peer.X(16, Forge.Hex("0003026832")); Do("protocol in ServerHello", "H", Session.IllegalMessage, 110);
+  New; p.more := Forge.Hex("00"); Do("half an extension", "H", Session.IllegalMessage, 50);
+  New; p.tail[7] := Forge.Hex("00"); Do("byte behind ServerHello", "H", Session.IllegalMessage, 50);
+  New; p.given[7] := TRUE; Do("empty ServerHello", "H", Session.IllegalMessage, 50);
+  New; p.warning := Forge.Hex("0246"); Do("alert: version", "A", Session.OldProtocol, Peer.None); ASSERT(Session.Alert(s) = 70);
+  New; p.warning := Forge.Hex("0247"); Do("alert: insufficient", "A", Session.NoAgreement, Peer.None);
+  New; p.warning := Forge.Hex("0278"); Do("alert: protocol", "HA", Session.WrongProtocol, Peer.None);
+  New; p.warning := Forge.Hex("0170"); Do("alert as a warning", "A", Session.Refused, Peer.None);
+  New; p.warning := Forge.Hex("02"); Do("short alert", "A", Session.IllegalMessage, 50);
+  New; p.warning := Forge.Hex("022800"); Do("long alert", "HA", Session.IllegalMessage, 50);
+  New; p.raw := Text.Encode("HTTP/1.1 400 Bad Request"); Do("HTTP", "P", Session.NotTLS, Peer.None);
+  New; p.raw := Text.Encode("SSH-2"); Do("SSH", "P", Session.NotTLS, Peer.None);
+  New; p.raw := Forge.Hex("1602000001"); Do("SSL 2", "P", Session.NotTLS, Peer.None)
+END Hellos;
+
+PROCEDURE Retries;
+BEGIN
+  New; p.cookie := Forge.Hex("ABCD"); Do("cookie", "Q" + Good, Session.Ended, Peer.None); ASSERT((p.cookieBack = Forge.Hex("0002ABCD")) & (p.hellos = 2) & (p.switches = 1));
+  New; p.suite := 1302H; p.cookie := Forge.Hex("AB"); Do("cookie, SHA-384", "QS" + Good, Session.Ended, Peer.None);
+  New; p.cookie := Peer.Zeros(Session.MaxCookie); Do("longest cookie", "Q" + Good, Session.Ended, Peer.None); ASSERT(LEN(p.cookieBack) = 2 + Session.MaxCookie);
+  New; p.cookie := Peer.Zeros(Session.MaxCookie + 1); Do("cookie too long", "Q", Session.TooLarge, 47);
+  New; p.cookie := Forge.Hex("AB"); Do("twice", "QQ", Session.IllegalMessage, 10);
+  New; Do("no change", "Q", Session.IllegalMessage, 47);
+  New; p.retryGroup := 1DH; Peer.Listen(p, s); Peer.Feed(p, s, Peer.Make(p, "Q")); ASSERT(Session.Status(s) = Session.IllegalMessage);
+  New; p.retryGroup := 1DH; Do("the group that was shared", "Q", Session.IllegalMessage, 47);
+  New; p.retryGroup := Peer.Hybrid; Do("the other group that was shared", "Q", Session.IllegalMessage, 47);
+  New; p.retryGroup := 17H; Do("P-256", "Q", Session.Again, Peer.None); Peer.UseHybrid(p); p.group := 1DH; Do("X25519 after asking for P-256", "H", Session.IllegalMessage, 47);
+  New; p.retryGroup := 1DH; p.cookie := Forge.Hex("AB"); Do("the group that was shared, with a cookie", "Q", Session.IllegalMessage, 47);
+  New; p.retryGroup := 17H; Do("P-256", "Q", Session.Again, Peer.None); Peer.UseP256(p); Do("P-256", Good, Session.Ended, Peer.None); ASSERT(Session.Group(s) = "secp256r1");
+  New; p.retryGroup := 17H; p.suite := 1302H; p.cookie := Forge.Hex("AB"); Do("P-256 and a cookie", "QS", Session.Again, Peer.None); Peer.UseP256(p); Do("P-256 and a cookie", Good, Session.Ended, Peer.None);
+  ASSERT(LEN(p.cookieBack) = 3);
+  New; Peer.UseP256(p); Do("P-256 without asking", "H", Session.IllegalMessage, 47);
+  New; p.retryGroup := 17H; Do("P-256", "Q", Session.Again, Peer.None); Do("X25519 after asking for P-256", "H", Session.IllegalMessage, 47);
+  New; p.retryGroup := 17H; Do("P-256", "Q", Session.Again, Peer.None); Peer.UseP256(p); p.public := Peer.Flip(p.public, 64, 0); Do("not on the curve", "H", Session.IllegalMessage, 47);
+  New; p.retryGroup := 17H; Do("P-256", "Q", Session.Again, Peer.None); Peer.UseP256(p); p.public := Forge.Hex("04") + Peer.Zeros(64); Do("zero point", "H", Session.IllegalMessage, 47);
+  New; p.retryGroup := 17H; Do("P-256", "Q", Session.Again, Peer.None); Peer.UseP256(p); p.public := Forge.Hex("02") + Peer.Part(p.public, 1, 32); Do("compressed point", "H", Session.IllegalMessage, 47);
+  New; p.retryGroup := 17H; Do("P-256", "Q", Session.Again, Peer.None); Peer.UseP256(p); p.public := Forge.Hex("00"); Do("point at infinity", "H", Session.IllegalMessage, 47);
+  New; p.retryGroup := 17H; Do("P-256 twice", "QQ", Session.IllegalMessage, 10);
+  New; p.retryGroup := 18H; Do("a group not offered", "Q", Session.IllegalMessage, 47);
+  New; p.more := Peer.X(44, Forge.Hex("0000")); Do("empty cookie", "Q", Session.IllegalMessage, 50);
+  New; p.more := Peer.X(0, Forge.Hex("")); Do("other extension", "Q", Session.IllegalMessage, 110);
+  New; p.noVersion := TRUE; p.cookie := Forge.Hex("AB"); Do("retry without version", "Q", Session.IllegalMessage, 109);
+  New; p.cookie := Forge.Hex("AB"); p.suite := 1301H; Do("first", "Q", Session.Again, Peer.None); p.suite := 1303H; Do("other suite after the retry", "H", Session.IllegalMessage, 47)
+END Retries;
+
+PROCEDURE Told;
+VAR long: STRING; i: INTEGER; other: Session.Options;
+
+  PROCEDURE With(protocols: STRING);
+  VAR o: Session.Options;
+  BEGIN o := options; o.protocols := protocols; Session.Close(s); Peer.Defaults(p); ASSERT(Session.Open(s, Host, o, Now) = Session.Ok) END With;
+
+  PROCEDURE Refuse(protocols: STRING);
+  VAR o: Session.Options;
+  BEGIN o := options; o.protocols := protocols; Session.Close(s); ASSERT(Session.Open(s, Host, o, Now) = Session.InvalidProtocols); ASSERT(~Session.Sending(s) & (Session.Status(s) = Session.Closed)) END Refuse;
+BEGIN
+  With("h2,http/1.1"); p.protocol := Text.Encode("http/1.1"); Do("protocol", Good, Session.Ended, Peer.None);
+  ASSERT((Session.Protocol(s) = "http/1.1") & (p.protocols = Peer.V(2, Peer.V(1, Text.Encode("h2")) + Peer.V(1, Text.Encode("http/1.1")))));
+  With("h2"); Do("no protocol", Good, Session.Ended, Peer.None); ASSERT(Session.Protocol(s) = "");
+  With("h2,http/1.1"); p.protocol := Text.Encode("h3"); Do("protocol not offered", "HE", Session.WrongProtocol, 47); ASSERT(Session.Protocol(s) = "");
+  With("h2,http/1.1"); p.protocol := Text.Encode("http/1"); Do("part of a protocol", "HE", Session.WrongProtocol, 47);
+  With("h2"); p.given[4] := TRUE; p.body[4] := Peer.V(2, Peer.X(16, Forge.Hex("0006026832026832"))); Do("two protocols", "HE", Session.IllegalMessage, 50);
+  With("h2"); p.given[4] := TRUE; p.body[4] := Peer.V(2, Peer.X(16, Forge.Hex("000100"))); Do("empty protocol", "HE", Session.IllegalMessage, 50);
+  With("h2"); p.given[4] := TRUE; p.body[4] := Peer.V(2, Peer.X(16, Forge.Hex("0003026832")) + Peer.X(16, Forge.Hex("0003026832"))); Do("protocol twice", "HE", Session.IllegalMessage, 47);
+  New; p.protocol := Text.Encode("h2"); Do("protocol unasked", "HE", Session.IllegalMessage, 110);
+  FOR i := 1 TO 255 DO long := long + "x" END;
+  With(long); Do("longest protocol", Good, Session.Ended, Peer.None); Refuse(long + "x");
+  long := long + ("," + (long + ("," + (long + ("," + Prefix(long, 254))))));
+  ASSERT(LEN(long) + 2 = Session.MaxProtocols); With(long + ",y"); Do("most protocols", Good, Session.Ended, Peer.None); Refuse(long + "x,y"); Refuse(","); Refuse("h2,"); Refuse(",h2"); Refuse("a,,b"); Refuse("a\nb");
+
+  New; p.given[4] := TRUE; p.body[4] := Peer.V(2, Peer.X(0, Forge.Hex("")) + Peer.X(10, Forge.Hex("0002001D"))); Do("name and groups", Good, Session.Ended, Peer.None);
+  New; p.given[4] := TRUE; p.body[4] := Peer.V(2, Peer.X(0, Forge.Hex("00"))); Do("name with content", "HE", Session.IllegalMessage, 50);
+  New; p.given[4] := TRUE; p.body[4] := Peer.V(2, Peer.X(0, Forge.Hex("")) + Peer.X(0, Forge.Hex(""))); Do("name twice", "HE", Session.IllegalMessage, 47);
+  New; p.given[4] := TRUE; p.body[4] := Peer.V(2, Peer.X(10, Forge.Hex("0003001D00"))); Do("odd groups", "HE", Session.IllegalMessage, 50);
+  New; p.given[4] := TRUE; p.body[4] := Peer.V(2, Peer.X(51, Forge.Hex("001D"))); Do("share in the wrong place", "HE", Session.IllegalMessage, 47);
+  New; p.given[4] := TRUE; p.body[4] := Peer.V(2, Peer.X(42, Forge.Hex(""))); Do("early data", "HE", Session.IllegalMessage, 110);
+  New; p.given[4] := TRUE; p.body[4] := Peer.V(2, Peer.X(0FF01H, Forge.Hex("00"))); Do("unknown extension", "HE", Session.IllegalMessage, 110);
+  New; p.tail[4] := Forge.Hex("00"); Do("byte behind the extensions", "HE", Session.IllegalMessage, 50);
+  New; p.given[4] := TRUE; p.body[4] := Forge.Hex("0001"); Do("missing extensions", "HE", Session.IllegalMessage, 50);
+  (* An address is not told, and neither is no name at all. *)
+  Session.Close(s); Peer.Defaults(p); ASSERT(Session.Open(s, "192.0.2.7", options, Now) = Session.Ok); Do("address", "HE", Session.Again, Peer.None); ASSERT(LEN(p.host) = 0);
+  New; p.given[4] := TRUE; p.body[4] := Peer.V(2, Peer.X(0, Forge.Hex(""))); Session.Close(s); ASSERT(Session.Open(s, "192.0.2.7", options, Now) = Session.Ok);
+  Do("name unasked", "HE", Session.IllegalMessage, 110);
+  Session.Close(s); Peer.Defaults(p); ASSERT(Session.Open(s, "WWW.Example.ORG.", options, Now) = Session.Ok); Do("name in capitals", Good, Session.Ended, Peer.None); ASSERT(p.host = Text.Encode(Host));
+
+  (* A certificate of the client. *)
+  New; Do("asked", "HS(ERCVF)DN", Session.Ended, Peer.None); ASSERT(p.empty & p.finished);
+  New; Do("asked twice", "HERR", Session.IllegalMessage, 10);
+  New; p.given[17] := TRUE; p.body[17] := Forge.Hex("0101") + Peer.V(2, Peer.X(13, Forge.Hex("00020807"))); Do("context", "HER", Session.IllegalMessage, 47);
+  New; p.given[17] := TRUE; p.body[17] := Forge.Hex("000000"); Do("asked without algorithms", "HER", Session.IllegalMessage, 109);
+  New; p.given[17] := TRUE; p.body[17] := Forge.Hex("00") + Peer.V(2, Peer.X(47, Forge.Hex("AA")) + Peer.X(13, Forge.Hex("00020807"))); Do("asked with more", "HER", Session.Again, Peer.None);
+  New; p.tail[17] := Forge.Hex("00"); Do("byte behind the request", "HER", Session.IllegalMessage, 50)
+END Told;
+
+PROCEDURE Proofs;
+VAR leaf: Forge.Spec; der, all: BYTES; i: INTEGER;
+BEGIN
+  New; p.given[2] := TRUE; p.body[2] := Forge.Hex("00000000"); Do("no certificate", "HEC", Session.IllegalMessage, 50);
+  New; p.given[2] := TRUE; p.body[2] := Forge.Hex("0101") + Peer.V(3, p.chain); Do("context", "HEC", Session.IllegalMessage, 47);
+  New; p.chain := Forge.Hex("0000000000"); Do("empty certificate", "HEC", Session.IllegalMessage, 50);
+  Forge.Leaf(leaf); der := Forge.Issue(leaf);
+  New; p.chain := Peer.V(3, der) + Peer.V(2, Peer.X(5, Forge.Hex("00"))); Do("extension at a certificate", "HEC", Session.IllegalMessage, 110);
+  New; p.tail[2] := Forge.Hex("00"); Do("byte behind the certificates", "HEC", Session.IllegalMessage, 50);
+  New; p.chain := Peer.Entry(der + der); Do("two in one entry", "HEC", Session.NotTrusted, 42);
+  New; p.chain := Peer.Entry(Text.Encode(Forge.PEM(der))); Do("PEM", "HEC", Session.NotTrusted, 42);
+  New; p.chain := Peer.Entry(Forge.Hex("3003020100")); Do("not a certificate", "HEC", Session.NotTrusted, 42);
+  New; Forge.Leaf(leaf); leaf.names := Forge.DNS("other.example"); p.chain := Peer.Entry(Forge.Issue(leaf)); Do("other host", "HEC", Session.NotTrusted, 42); ASSERT(Session.Trust(s) = Certificates.WrongHost);
+  New; Forge.Leaf(leaf); leaf.until := Now - 5; p.chain := Peer.Entry(Forge.Issue(leaf)); Do("expired", "HEC", Session.NotTrusted, 45); ASSERT(Session.Trust(s) = Certificates.Expired);
+  New; Forge.Leaf(leaf); leaf.issuer := "Nobody"; p.chain := Peer.Entry(Forge.Issue(leaf)); Do("unknown issuer", "HEC", Session.NotTrusted, 48);
+  New; Forge.Leaf(leaf); leaf.purposes := "2"; p.chain := Peer.Entry(Forge.Issue(leaf)); Do("for clients", "HEC", Session.NotTrusted, 42);
+  FOR i := 1 TO Session.MaxChain DO all := all + Peer.Entry(der) END;
+  New; p.chain := all; Do("longest list", Good, Session.Ended, Peer.None);
+  New; p.chain := all + Peer.Entry(der); Do("list too long", "HEC", Session.TooLarge, 42);
+
+  New; p.flip := "V"; Do("wrong signature", "HECV", Session.NotAuthentic, 51);
+  New; p.key := 2; Do("signature of another key", "HECV", Session.NotAuthentic, 51);
+  New; p.context := "TLS 1.3, client CertificateVerify"; Do("signature of a client", "HECV", Session.NotAuthentic, 51);
+  New; p.scheme := 403H; Do("ECDSA with this key", "HECV", Session.IllegalMessage, 47);
+  New; p.scheme := 804H; Do("RSA with this key", "HECV", Session.IllegalMessage, 47);
+  New; p.scheme := 401H; Do("PKCS #1", "HECV", Session.IllegalMessage, 47);
+  New; p.scheme := 808H; Do("Ed448", "HECV", Session.IllegalMessage, 47);
+  New; p.tail[21] := Forge.Hex("00"); Do("byte behind the signature", "HECV", Session.IllegalMessage, 50);
+  New; p.given[21] := TRUE; p.body[21] := Forge.Hex("08070000"); Do("empty signature", "HECV", Session.NotAuthentic, 51);
+  New; p.flip := "F"; Do("wrong Finished", "HECVF", Session.NotAuthentic, 51);
+  New; p.tail[5] := Forge.Hex("00"); Do("long Finished", "HECVF", Session.IllegalMessage, 50);
+  New; p.given[5] := TRUE; Do("empty Finished", "HECVF", Session.IllegalMessage, 50);
+  New; p.given[5] := TRUE; p.body[5] := Peer.Zeros(32); Do("zero Finished", "HECVF", Session.NotAuthentic, 51)
+END Proofs;
+
+PROCEDURE Records;
+VAR i: INTEGER; all, sealed: BYTES;
+BEGIN
+  New; p.data := Peer.Zeros(16384); Do("longest record", Good, Session.Ended, Peer.None); ASSERT(LEN(p.got) = 16384);
+  New; p.data := Peer.Zeros(16384); Do("longest record", "HECVF", Session.Again, Peer.None); p.data := Peer.Zeros(100); p.padding := 16284; Do("longest padding", "DN", Session.Ended, Peer.None); ASSERT(LEN(p.got) = 100);
+  New; Do("padding too long", "HECVF", Session.Again, Peer.None); p.data := Peer.Zeros(100); p.padding := 16285; Do("padding too long", "D", Session.IllegalMessage, 22); ASSERT(LEN(p.got) = 0);
+  New; Do("padding too long", "HECVF", Session.Again, Peer.None); p.data := Peer.Zeros(16384); p.padding := 1; Do("padding too long", "D", Session.IllegalMessage, 22);
+  (* The length on the wire is judged before the rest has come. *)
+  New; Do("open", "HECVF", Session.Again, Peer.None); p.raw := Forge.Hex("1703034100"); Do("longest on the wire", "P", Session.Again, Peer.None);
+  New; Do("open", "HECVF", Session.Again, Peer.None); p.raw := Forge.Hex("1703034101"); Do("too long on the wire", "P", Session.IllegalMessage, 22);
+  New; Do("text too long", "HECVF", Session.Again, Peer.None); p.data := Peer.Zeros(16385); Do("text too long", "D", Session.IllegalMessage, 22); ASSERT(LEN(p.got) = 0);
+  New; p.raw := Forge.Hex("1603034001") + Peer.Zeros(16385); Do("plain record too long", "P", Session.IllegalMessage, 22);
+  New; p.raw := Forge.Hex("1603030000"); Do("empty record", "P", Session.IllegalMessage, 10);
+  New; p.raw := Forge.Hex("1603030000"); Do("empty record later", "HP", Session.IllegalMessage, 10);
+  New; p.raw := Forge.Hex("1903030001AA"); Do("unknown kind", "HP", Session.IllegalMessage, 10);
+  New; p.raw := Peer.Plain(20, Forge.Hex("02")); Do("wrong ChangeCipherSpec", "P", Session.IllegalMessage, 10);
+  New; p.raw := Peer.Plain(20, Forge.Hex("0101")); Do("long ChangeCipherSpec", "HP", Session.IllegalMessage, 10);
+  New; p.raw := Peer.Plain(22, Forge.Hex("080000020000")); Do("message in the clear", "HP", Session.IllegalMessage, 10);
+  New; p.raw := Peer.Plain(21, Forge.Hex("0228")); Do("alert in the clear", "HP", Session.IllegalMessage, 10);
+  New; p.raw := Peer.Plain(23, Peer.Zeros(16)); Do("shorter than a tag", "HP", Session.NotAuthentic, 20);
+  New; p.raw := Peer.Plain(23, Peer.Zeros(17)); Do("not sealed", "HP", Session.NotAuthentic, 20);
+  New; p.kind := 22; p.raw := Peer.Zeros(0); Do("empty message record", "HZ", Session.IllegalMessage, 10);
+  New; p.kind := 22; Do("empty message record", "HECVFZ", Session.IllegalMessage, 10);
+  New; p.kind := 21; Do("empty alert", "HECVFZ", Session.IllegalMessage, 50);
+  New; p.kind := 20; p.raw := Forge.Hex("01"); Do("sealed ChangeCipherSpec", "HZ", Session.IllegalMessage, 10);
+  New; p.kind := 0; p.raw := Peer.Zeros(5); Do("only zeros", "HECVFZ", Session.IllegalMessage, 10);
+  New; p.kind := 24; p.raw := Forge.Hex("01"); Do("heartbeat", "HECVFZ", Session.IllegalMessage, 10);
+
+  (* A record once more, left out, in another order. *)
+  New; Do("open", "HECVF", Session.Again, Peer.None); sealed := Peer.Make(p, "D"); p.raw := sealed; Do("once", "P", Session.Again, Peer.None); Do("once more", "P", Session.NotAuthentic, 20);
+  ASSERT(p.got = Text.Encode("data"));
+  New; Do("open", "HECVF", Session.Again, Peer.None); sealed := Peer.Make(p, "D"); Do("left out", "D", Session.NotAuthentic, 20); ASSERT(LEN(p.got) = 0);
+  (* One wrong bit anywhere in a record. *)
+  sealed := Forge.Hex("");
+  FOR i := 0 TO 25 DO
+    New; Do("open", "HECVF", Session.Again, Peer.None); sealed := Peer.Make(p, "D"); ASSERT(LEN(sealed) = 26); p.raw := Peer.Flip(sealed, i, i MOD 8);
+    IF i = 0 THEN Do("wrong bit", "P", Session.IllegalMessage, 10)
+    ELSIF i = 3 THEN Do("wrong bit", "PS", Session.Again, Peer.None)       (* The length says 2069: it waits for more. *)
+    ELSIF i = 4 THEN Do("wrong bit", "P", Session.NotAuthentic, 20)        (* 5 bytes, less than a tag. *)
+    ELSE Do("wrong bit", "P", Session.NotAuthentic, 20) END;
+    ASSERT(LEN(p.got) = 0)
+  END;
+  all := sealed
+END Records;
+
+(* A key that is known. The certificate only carries it. *)
+PROCEDURE Pinned;
+VAR none: Session.Options; leaf: Forge.Spec; right, wrong: Ed25519.PublicKey; key: Ed25519.PrivateKey;
+
+  PROCEDURE Open(key: Ed25519.PublicKey; host: STRING);
+  BEGIN Session.Close(s); Peer.Defaults(p); ASSERT(Session.OpenPinned(s, key, host, none) = Session.Ok) END Open;
+BEGIN
+  Forge.KeyOf(1, key); ASSERT(Ed25519.PublicOf(key, right) = Ed25519.Ok); Forge.KeyOf(2, key); ASSERT(Ed25519.PublicOf(key, wrong) = Ed25519.Ok);
+  Open(right, Host); Do("pinned", Good, Session.Ended, Peer.None); ASSERT((p.host = Text.Encode(Host)) & (Session.Trust(s) = Certificates.NoCertificate));
+  Open(right, ""); Forge.Leaf(leaf); leaf.issuer := "Nobody"; leaf.until := Forge.Start + 1; leaf.names := Forge.DNS("other.example"); p.chain := Peer.Entry(Forge.Issue(leaf));
+  Do("pinned, nothing else is right", Good, Session.Ended, Peer.None); ASSERT(LEN(p.host) = 0);
+  Open(wrong, Host); Do("pinned, another key", "HEC", Session.WrongKey, 42);
+  Open(right, Host); p.key := 2; Do("pinned, the server does not have the key", "HECV", Session.NotAuthentic, 51);
+  Open(right, Host); Forge.Leaf(leaf); leaf.keyDER := Forge.S(Forge.S(Forge.Hex("06072A8648CE3D020106082A8648CE3D030107")) + Forge.T(3, Forge.Hex("0004") + Peer.Zeros(64)));
+  p.chain := Peer.Entry(Forge.Issue(leaf)); Do("pinned, a key of another kind", "HEC", Session.WrongKey, 42);
+  Session.Close(s);
+  ASSERT(Session.OpenPinned(s, right, "a b", none) = Session.InvalidHost)
+END Pinned;
+
+(* The size of the right ServerHello. *)
+PROCEDURE HelloSize(): INTEGER;
+BEGIN RETURN 4 + 2 + 32 + 33 + 2 + 1 + 2 + 6 + 40 END HelloSize;
+
+(* The limits, on both sides. *)
+PROCEDURE Limits;
+VAR i, left, turn: INTEGER; many: STRING; big: BYTES; wire: ARRAY 40000 OF BYTE; n: INTEGER;
+
+  PROCEDURE Quiet(letter: CHAR; count: INTEGER);
+  VAR i: INTEGER; all: BYTES;
+  BEGIN
+    i := 0;
+    WHILE i < count DO all := all + Peer.Make(p, letter); INC(i); IF (LEN(all) > 30000) OR (i = count) THEN Peer.Feed(p, s, all); all := Forge.Hex("") END END;
+    Peer.Listen(p, s)
+  END Quiet;
+BEGIN
+  FOR i := 1 TO 3 DO
+    New; Do("open", "HECVFD", Session.Again, Peer.None); many := "eTU"; Quiet(many[i - 1], Session.MaxQuiet); Do("quiet", "D", Session.Again, Peer.None);
+    Quiet(many[i - 1], Session.MaxQuiet); ASSERT(Session.Status(s) = Session.Ok); Quiet(many[i - 1], 1); ASSERT((Session.Status(s) = Session.TooMuch) & (p.alert = 10))
+  END;
+  New; Quiet("S", Session.MaxQuiet + 1); ASSERT((Session.Status(s) = Session.TooMuch));
+  (* A key update that wants one is answered once, however many come before the answer goes out. *)
+  New; Do("open", "HECVF", Session.Again, Peer.None); Peer.Feed(p, s, Peer.Make(p, "W") + Peer.Make(p, "W")); ASSERT(Session.Sending(s)); Peer.Listen(p, s); ASSERT(p.updates = 1);
+  ASSERT(Session.WriteSome(s, wire, 0, 3, n) = Session.Ok); Peer.Listen(p, s); ASSERT(LEN(p.said) = 3); Do("after the update", "DWD", Session.Again, Peer.None); ASSERT(p.updates = 2);
+  Peer.Feed(p, s, Peer.Make(p, "W")); ASSERT(Session.WriteSome(s, wire, 0, 3, n) = Session.Ok); Peer.Listen(p, s); ASSERT((LEN(p.said) = 6) & (p.updates = 3));
+  New; p.given[20] := TRUE; p.body[20] := Forge.Hex("02"); Do("wrong KeyUpdate", "HECVF", Session.Again, Peer.None); p.kind := 22; p.raw := Forge.Hex("1800000102"); Do("wrong KeyUpdate", "Z", Session.IllegalMessage, 47);
+  New; p.kind := 22; p.raw := Forge.Hex("180000020000"); Do("long KeyUpdate", "HECVFZ", Session.IllegalMessage, 50);
+  New; p.kind := 22; p.raw := Forge.Hex("04020001"); Do("ticket too long", "HECVFZ", Session.TooLarge, 50);
+  New; p.kind := 22; p.raw := Forge.Hex("04020000"); Do("longest ticket", "HECVFZ", Session.Again, Peer.None);
+
+  (* All the messages before data. A certificate that says it is as long as this reaches the limit exactly, or one byte over it. *)
+  FOR turn := 0 TO 1 DO
+    New; Do("extensions", "H", Session.Again, Peer.None);
+    left := Session.MaxHandshake - 6 - HelloSize(); p.kind := 22;
+    p.raw := Forge.Hex("080000020000"); Do("extensions", "Z", Session.Again, Peer.None);
+    p.raw := Forge.Byte(11) + Peer.N(left - 4 + 100, 3); Do("long certificate", "Z", Session.Again, Peer.None); DEC(left, 4);
+    WHILE left > 16000 DO p.raw := Peer.Zeros(16000); Do("long certificate", "Z", Session.Again, Peer.None); DEC(left, 16000) END;
+    p.raw := Peer.Zeros(left + turn);
+    IF turn = 0 THEN Do("just as long as allowed", "Z", Session.Again, Peer.None) ELSE Do("a byte too long", "Z", Session.TooLarge, 50) END
+  END;
+  New; p.kind := 22; p.raw := Forge.Hex("08020000"); Do("says it is too long", "HZ", Session.TooLarge, 50);
+
+  (* So many records before data can flow, and one more. *)
+  FOR turn := 0 TO 1 DO
+    New; Do("many records", "HE", Session.Again, Peer.None); p.kind := 22;
+    p.raw := Forge.Byte(11) + Peer.N(60000, 3); Do("many records", "Z", Session.Again, Peer.None); p.raw := Forge.Byte(0);
+    Quiet("Z", Session.MaxRecords - 3 + turn);
+    IF turn = 0 THEN ASSERT(Session.Status(s) = Session.Ok)
+    ELSE ASSERT((Session.Status(s) = Session.TooMuch) & (p.alert = 10)); ASSERT(Text.Contains(Session.Explain(s), "than this library accepts")) END
+  END;
+  big := Forge.Hex("")
+END Limits;
+
+(* The bytes of one long message, as big an array as Supply may get at once. *)
+PROCEDURE Fill(VAR wire: ARRAY OF BYTE; data: BYTES): INTEGER;
+VAR all: Bytes.Range;
+BEGIN all.count := LEN(data); ASSERT(Managed.CopyFrom(data, all, wire, 0)); RETURN LEN(data) END Fill;
+
+(* One dear thing in each step, and none without one: the key agreement, each signature of the certificates, and the proof. *)
+PROCEDURE Steps;
+CONST Wrong = 5;
+VAR wire: ARRAY 40000 OF BYTE; size, at, n, steps, i, status, turn: INTEGER; more: BOOLEAN; leaf, middle: Forge.Spec; all: BYTES;
+BEGIN
+  (* Two signatures, and as many more as there are authorities of the right name that did not sign. *)
+  Forge.Leaf(leaf); leaf.issuer := "Middle"; leaf.signer := 101; all := Peer.Entry(Forge.Issue(leaf));
+  FOR i := 1 TO Wrong DO Forge.Authority(middle, "Middle", 120, "Root", 100); middle.serial := i; all := all + Peer.Entry(Forge.Issue(middle)) END;
+  Forge.Authority(middle, "Middle", 101, "Root", 100); all := all + Peer.Entry(Forge.Issue(middle));
+  FOR turn := 0 TO 1 DO
+    New; p.chain := all; IF turn = 1 THEN p.key := 2 END; Peer.Listen(p, s);
+    size := Fill(wire, Peer.Make(p, "H") + (Peer.Make(p, "E") + (Peer.Make(p, "C") + (Peer.Make(p, "V") + Peer.Make(p, "F"))))); at := 0; steps := 0; status := Session.Ok;
+    WHILE (status = Session.Ok) & ((at < size) OR more) DO
+      status := Session.SupplySome(s, wire, at, size - at, n, more); INC(at, n); INC(steps); INC(count);
+      ASSERT(~more OR ~Session.Ready(s)); ASSERT((Session.Trust(s) = Certificates.NoCertificate) = (steps < 1 + (2 + Wrong)))
+    END;
+    IF turn = 0 THEN ASSERT((status = Session.Ok) & Session.Ready(s) & (steps = 1 + (2 + Wrong) + 1 + 1))
+    ELSE ASSERT((status = Session.NotAuthentic) & ~more & (steps = 1 + (2 + Wrong) + 1)) END
+  END
+END Steps;
+
+(* The time in microseconds that count records with one byte of text take, the best of three. In the handshake a long message has begun, of
+   which so many bytes are there already. *)
+PROCEDURE Cost(count, before: INTEGER): INTEGER;
+VAR wire: ARRAY 100000 OF BYTE; got: ARRAY 100 OF BYTE; size, at, n, status, turn, best, time, k: INTEGER; clock: Time.Clock; start: Time.Instant; passed: Time.Duration; all, part: BYTES;
+BEGIN
+  best := 0;
+  FOR turn := 1 TO 3 DO
+    New;
+    IF before < 0 THEN Do("open", "HECVF", Session.Again, Peer.None); p.data := Forge.Byte(7)
+    ELSE
+      Do("open", "HE", Session.Again, Peer.None); p.kind := 22; p.raw := Forge.Byte(11) + Peer.N(120000, 3); Do("open", "Z", Session.Again, Peer.None);
+      k := before; WHILE k > 0 DO p.raw := Peer.Zeros(10000); Do("open", "Z", Session.Again, Peer.None); DEC(k, 10000) END; p.raw := Forge.Byte(0)
+    END;
+    all := Forge.Hex(""); FOR k := 1 TO count DO IF before < 0 THEN part := Peer.Make(p, "D") ELSE part := Peer.Make(p, "Z") END; all := all + part END;
+    size := Fill(wire, all); at := 0; Time.Now(clock, start); status := Session.Ok;
+    WHILE (status = Session.Ok) & (at < size) DO
+      status := Session.Supply(s, wire, at, size - at, n); INC(at, n); IF before < 0 THEN ASSERT(Session.ReadSome(s, got, 0, 100, n) = Session.Ok) END
+    END;
+    ASSERT(Time.Since(clock, start, passed)); ASSERT((status = Session.Ok) & (at = size)); time := Time.InNanoseconds(passed) DIV 1000 + 1;
+    IF (best = 0) OR (time < best) THEN best := time END
+  END;
+  RETURN best
+END Cost;
+
+(* Many small records cost as much as they are many, whatever came before them and however much came with them. *)
+PROCEDURE Growth;
+VAR few, many: INTEGER;
+BEGIN
+  few := Cost(900, 0); many := Cost(900, 110000); ASSERT(many < 3*few); (* handshake *)
+  few := Cost(500, -1); many := Cost(4000, -1); ASSERT(many < 3*8*few)
+END Growth;
+
+(* The connection ends at any point. *)
+PROCEDURE Cuts;
+VAR i, status: INTEGER; part, script: STRING; all: BYTES;
+BEGIN
+  script := "HECVFD";
+  FOR i := 0 TO LEN(script) DO
+    part := Prefix(script, i);
+    New; Do("before the cut", part, Session.Again, Peer.None); ASSERT(Session.Cut(s) = Session.Truncated); ASSERT((Session.Cut(s) = Session.Truncated) & (Peer.Read(p, s) = Session.Truncated) & ~Session.Sending(s));
+    New; Do("before the cut", part, Session.Again, Peer.None); all := Peer.Make(p, "D"); Peer.Feed(p, s, Peer.Part(all, 0, LEN(all) - 1)); ASSERT((Session.Cut(s) = Session.Truncated) & (LEN(p.got) = 4*ORD(i = 6)))
+  END;
+  (* What came before the cut can still be read. *)
+  New; Do("before the cut", "HECVF", Session.Again, Peer.None); Peer.Feed(p, s, Peer.Make(p, "D")); ASSERT(Session.Cut(s) = Session.Truncated); status := Peer.Read(p, s);
+  ASSERT((status = Session.Truncated) & (p.got = Text.Encode("data")));
+  New; Do("before the cut", "HECVF", Session.Again, Peer.None); Peer.Feed(p, s, Peer.Make(p, "D") + Peer.Make(p, "N")); ASSERT(Session.Cut(s) = Session.Ended)
+END Cuts;
+
+PROCEDURE Handles;
+VAR a, b, copy, none: Session.Session; block: ARRAY 40 OF BYTE; n: INTEGER; empty: Session.Options; certificate: Certificates.Certificate; q: Peer.Server;
+
+  PROCEDURE IsClosed(x: Session.Session): BOOLEAN;
+  VAR s: Session.Session; block: ARRAY 40 OF BYTE; n: INTEGER;
+  BEGIN
+    s := x; ASSERT((Session.Status(s) = Session.Closed) & (Session.WriteSome(s, block, 0, 4, n) = Session.Closed) & (Session.ReadSome(s, block, 0, 4, n) = Session.Closed));
+    ASSERT((Session.Supply(s, block, 0, 4, n) = Session.Closed) & (Session.Drain(s, block, 0, 4, n) = Session.Closed) & (n = 0) & (Session.Cut(s) = Session.Closed));
+    ASSERT((Session.ShutdownWrite(s) = Session.Closed) & (Session.Export(s, "x", block) = Session.Closed) & ~Session.Sending(s) & ~Session.Ready(s));
+    ASSERT((Session.Protocol(s) = "") & (Session.Cipher(s) = "") & (Session.Alert(s) = -1) & (Session.Trust(s) = Certificates.NoCertificate) & (Session.Explain(s) # ""));
+    Session.Close(s);
+    RETURN TRUE
+  END IsClosed;
+BEGIN
+  ASSERT(IsClosed(none) & ~Session.Peer(none, certificate));
+  Peer.Defaults(p); Peer.Defaults(q); Session.Close(s);
+  ASSERT(Session.Open(a, Host, options, Now) = Session.Ok); copy := a; Session.Close(a); ASSERT(Session.Open(a, Host, options, Now) = Session.Ok);
+  ASSERT((Session.Status(copy) = Session.Closed) & (Session.Status(a) = Session.Ok)); Session.Close(a);
+  ASSERT(Session.Open(a, Host, options, Now) = Session.Ok); copy := a;
+  ASSERT((Session.Open(a, Host, options, Now) = Session.Busy) & (Session.Open(copy, Host, options, Now) = Session.Busy));
+  ASSERT(Session.Open(b, Host, options, Now) = Session.Ok);
+  (* Both ways to one session use up the same numbers, so no nonce comes twice: Peer checks each. *)
+  ASSERT((Peer.Play(p, a, "HECVF") = Session.Again) & (Peer.Play(q, b, "HECVF") = Session.Again));
+  ASSERT(Session.WriteSome(a, block, 0, 4, n) = Session.Ok); Peer.Listen(p, copy); ASSERT(Session.WriteSome(copy, block, 0, 4, n) = Session.Ok); Peer.Listen(p, a); ASSERT(LEN(p.said) = 8);
+  Session.Close(a); ASSERT(IsClosed(a) & IsClosed(copy)); ASSERT((Peer.Play(q, b, "D") = Session.Again) & (LEN(q.got) = 4));
+  (* ShutdownWrite before the session is ready gives it up. Stops does this at every point. *)
+  ASSERT((Session.Open(a, Host, options, Now) = Session.Ok) & (Session.ShutdownWrite(a) = Session.Ok)); ASSERT(Session.Status(a) = Session.Closed); Session.Close(a);
+  (* A new session never answers to an old copy. *)
+  ASSERT(Session.Open(a, Host, options, Now) = Session.Ok); ASSERT(IsClosed(copy)); Session.Close(a); Session.Close(a); Session.Close(b); ASSERT(IsClosed(b));
+
+  ASSERT((Session.Open(a, Host, empty, Now) = Session.NoRoots) & (Session.Open(a, "", options, Now) = Session.InvalidHost) & (Session.Open(a, "a b", options, Now) = Session.InvalidHost) & IsClosed(a));
+  ASSERT(Session.Open(a, Host, options, Now) = Session.Ok);
+  ASSERT((Session.Drain(a, block, 0, 41, n) = Session.InvalidRange) & (Session.Drain(a, block, -1, 4, n) = Session.InvalidRange) & (Session.Supply(a, block, 39, 2, n) = Session.InvalidRange));
+  ASSERT((Session.WriteSome(a, block, 0, 41, n) = Session.InvalidRange) & (Session.ReadSome(a, block, 41, 0, n) = Session.InvalidRange) & (Session.Export(a, "", block) = Session.InvalidRange));
+  ASSERT((Session.Drain(a, block, 0, 0, n) = Session.Ok) & (n = 0) & (Session.Supply(a, block, 0, 0, n) = Session.Ok) & (Session.Status(a) = Session.Ok)); Session.Close(a)
+END Handles;
+
+(* One bit wrong at many places of what is on the wire. Nothing may trap, and the session never opens. *)
+PROCEDURE Damage;
+CONST Way = "HECVF";
+VAR i, j, k, status, sizes: INTEGER; all: BYTES; q: Peer.Server;
+BEGIN
+  FOR k := 0 TO 4 DO
+    New; Do("before", Prefix(Way, k), Session.Again, Peer.None); all := Peer.Make(p, Way[k]); sizes := LEN(all); i := 0;
+    WHILE i < sizes DO
+      New; Do("before", Prefix(Way, k), Session.Again, Peer.None);
+      all := Peer.Make(p, Way[k]); j := i MOD 8;
+      IF i < LEN(all) THEN
+        Peer.Feed(p, s, Peer.Flip(all, i, j)); status := Session.Status(s);
+        (* Of a plain record the version does not count. The length may only make it wait. *)
+        IF (k > 0) & (i # 3) & (i # 4) THEN ASSERT(status # Session.Ok) END; ASSERT(~Session.Ready(s) & (LEN(p.got) = 0))
+      END;
+      INC(i, 1 + 6*ORD(i > 12)); INC(count)
+    END
+  END
+END Damage;
+
+(* The bytes in the content of a message. *)
+PROCEDURE Size(letter: CHAR): INTEGER;
+VAR size: INTEGER;
+BEGIN
+  IF letter = "H" THEN size := HelloSize() - 4 ELSIF letter = "E" THEN size := 2 ELSIF letter = "R" THEN size := 11
+  ELSIF letter = "C" THEN size := 4 + LEN(p.chain) ELSIF letter = "V" THEN size := 68 ELSE size := 32 END;
+  RETURN size
+END Size;
+
+(* The same inside of the messages, and messages that end early, both sealed and proved as if they were right. *)
+PROCEDURE Wrong;
+CONST Way = "HERCVF"; Checked = "CVF";
+VAR i, k, size, status: INTEGER; c: CHAR;
+BEGIN
+  FOR k := 0 TO LEN(Way) - 1 DO
+    c := Way[k]; New; size := Size(c); i := 0;
+    WHILE i < size DO
+      New; p.flip := c; p.at := i; INC(count);
+      (* With another cipher or share the two do not understand each other, so nobody listens to the answer. *)
+      IF c = "H" THEN Peer.Listen(p, s); Peer.Feed(p, s, Peer.Make(p, "H")); Peer.Feed(p, s, Peer.Make(p, "E")); ASSERT(~Session.Ready(s))
+      ELSE status := Peer.Play(p, s, Way) END;
+      IF Text.Contains(Checked, STR(c)) THEN ASSERT((status # Session.Again) & (status # Session.Refused) & (p.alert # Peer.None)) END;
+      New; p.cut := c; p.at := i; status := Peer.Play(p, s, Way); INC(count);
+      ASSERT((status # Session.Again) & (p.alert # Peer.None)); ASSERT(~Session.Ready(s));
+      INC(i, 1 + 4*ORD(i > 60))
+    END
+  END
+END Wrong;
+
+PROCEDURE main(): INTEGER;
+VAR root: Forge.Spec; errorAt: INTEGER;
+BEGIN
+  Forge.Authority(root, "Root", 100, "Root", 100); ASSERT(Certificates.Read(Forge.Issue(root), options.roots, errorAt) = Certificates.Ok);
+  IF Process.Argument(0, only) # Process.Ok THEN only := "" END;
+  IF Wanted("right") THEN Right END; IF Wanted("order") THEN Order END; IF Wanted("between") THEN Between END; IF Wanted("hellos") THEN Hellos END;
+  IF Wanted("retries") THEN Retries END; IF Wanted("told") THEN Told END; IF Wanted("pinned") THEN Pinned END; IF Wanted("proofs") THEN Proofs END; IF Wanted("records") THEN Records END;
+  IF Wanted("limits") THEN Limits END; IF Wanted("steps") THEN Steps END; IF Wanted("growth") THEN Growth END; IF Wanted("cuts") THEN Cuts END; IF Wanted("handles") THEN Handles END; IF Wanted("stops") THEN Stops.Run(options, Now, 37) END;
+  IF Wanted("damage") THEN Damage END; IF Wanted("wrong") THEN Wrong END;
+  Session.Close(s); ASSERT(Console.PrintLine(Text.FromInt(count) + " sessions") = IO.Ok);
+  RETURN 0
+END main;
+END Main.

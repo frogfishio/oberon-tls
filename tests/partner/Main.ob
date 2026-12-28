@@ -1,0 +1,164 @@
+MODULE Main;
+(* TLS.Session against `openssl s_server` on this machine, and nowhere else. Arguments: the openssl program.
+   Keys, certificates and what the server says are written to the current folder. *)
+IMPORT Session := TLS.Session, Certificates := TLS.Certificates, Server, TCP := Net.TCP, IP := Net.IP, E := Host.Events, NS := Net.Status,
+  Children := Process.Children, Managed := Bytes.Managed, IO, Text, Text.UTF8, Time;
+
+CONST Host = "www.example.org";
+
+TYPE Result = RECORD status, trust: INTEGER; reply, protocol, cipher, group, explain: STRING; secret: ARRAY 32 OF BYTE; ready: BOOLEAN END;
+
+VAR roots: Certificates.List; wrong, count: INTEGER;
+
+PROCEDURE Await(VAR stream: TCP.Stream; interest: INTEGER);
+VAR events: E.Handle; key, flags, ignored: INTEGER;
+BEGIN
+  ASSERT(NS.FromHost(E.Create(events)) = IO.Ok); ASSERT(TCP.Watch(events, stream, interest, 1) = IO.Ok);
+  ignored := E.Wait(events, 1000, key, flags); ignored := TCP.Unwatch(events, stream); ignored := E.Close(events)
+END Await;
+
+PROCEDURE Dial(port: INTEGER; VAR stream: TCP.Stream);
+VAR code, tries, ignored: INTEGER; end: IP.Endpoint;
+BEGIN
+  Server.Local(port, end);
+  code := IO.Failed; tries := 0;
+  WHILE code # IO.Ok DO
+    code := TCP.Connect(stream, end);
+    IF code = IO.WouldBlock THEN Await(stream, TCP.Writable); code := TCP.Finish(stream) END;
+    IF code # IO.Ok THEN ignored := TCP.Close(stream); INC(tries); ASSERT(tries < 300); Server.Pause(50) END
+  END
+END Dial;
+
+PROCEDURE Part(data: ARRAY OF BYTE; count: INTEGER): BYTES;
+VAR value: BYTES;
+BEGIN ASSERT(Managed.Freeze(data, count, value) = Managed.Ok); RETURN value END Part;
+
+(* Send request, finish, and read until the end. *)
+PROCEDURE Talk(port: INTEGER; host: STRING; options: Session.Options; request: BYTES; finish: BOOLEAN; VAR r: Result);
+VAR s: Session.Session; stream: TCP.Stream; wire, data: ARRAY 20000 OF BYTE; n, sent, at, have, status, code, ignored, i, errorAt: INTEGER;
+    reply: BYTES; clock: Time.Clock; start: Time.Instant; passed: Time.Duration; done, finished: BOOLEAN; out: ARRAY 20000 OF BYTE; outAt, outHave, piece: INTEGER;
+BEGIN
+  r.status := Session.Open(s, host, options, Certificates.Now()); ASSERT(r.status = Session.Ok);
+  Dial(port, stream); Time.Now(clock, start); sent := 0; at := 0; have := 0; outAt := 0; outHave := 0; done := FALSE; finished := FALSE;
+  WHILE ~done DO
+    ASSERT(Time.Since(clock, start, passed)); ASSERT(Time.InSeconds(passed) < 60);
+    IF Session.Ready(s) & (sent < LEN(request)) THEN
+      piece := LEN(request) - sent; IF piece > LEN(data) THEN piece := LEN(data) END;
+      FOR i := 0 TO piece - 1 DO data[i] := request[sent + i] END;
+      status := Session.WriteSome(s, data, 0, piece, n); INC(sent, n)
+    ELSIF Session.Ready(s) & finish & ~finished THEN ASSERT(Session.ShutdownWrite(s) = Session.Ok); finished := TRUE END;
+    IF Session.Ready(s) & ~r.ready THEN
+      r.ready := TRUE; ASSERT(Session.Export(s, "EXPORTER-test", r.secret) = Session.Ok); r.protocol := Session.Protocol(s); r.cipher := Session.Cipher(s); r.group := Session.Group(s)
+    END;
+    IF outAt = outHave THEN outAt := 0; ASSERT(Session.Drain(s, out, 0, LEN(out), outHave) = Session.Ok) END;
+    code := IO.Ok;
+    IF outAt < outHave THEN code := TCP.WriteSome(stream, out, outAt, outHave - outAt, n); INC(outAt, n) END;
+    REPEAT
+      status := Session.ReadSome(s, data, 0, LEN(data), n);
+      IF n > 0 THEN reply := reply + Part(data, n) END
+    UNTIL status # Session.Ok;
+    IF (status # Session.Again) & ((outAt = outHave) & ~Session.Sending(s) OR (code # IO.Ok) & (code # IO.WouldBlock)) THEN done := TRUE
+    ELSIF status = Session.Again THEN
+      IF at < have THEN ignored := Session.Supply(s, wire, at, have - at, n); INC(at, n)
+      ELSE
+        code := TCP.ReadSome(stream, wire, 0, LEN(wire), have); at := 0;
+        IF code = IO.WouldBlock THEN
+          IF outAt < outHave THEN Await(stream, TCP.Both) ELSIF ~Session.Sending(s) & (~Session.Ready(s) OR (sent = LEN(request)) & (finished OR ~finish)) THEN Await(stream, TCP.Readable) END
+        ELSIF code # IO.Ok THEN ignored := Session.Cut(s) END
+      END
+    END
+  END;
+  r.status := status; r.trust := Session.Trust(s); r.explain := Session.Explain(s);
+  IF Text.Decode(reply, r.reply, errorAt) # UTF8.Ok THEN r.reply := "" END;
+  Session.Close(s); ignored := TCP.Close(stream)
+END Talk;
+
+(* Start the server, talk to it once, and check the status. before is a command that feeds its standard input. *)
+PROCEDURE Case(name, key, flags, before, host: STRING; options: Session.Options; request: BYTES; finish: BOOLEAN; want: INTEGER; VAR r: Result);
+VAR server: Children.Child; port: INTEGER; fresh: Result;
+BEGIN
+  Server.Start(server, key, flags, before, port);
+  r := fresh; Talk(port, host, options, request, finish, r);
+  Server.Wait(server);
+  INC(count);
+  IF r.status = want THEN Server.Say("ok    " + (name + (": " + r.explain)))
+  ELSE INC(wrong); Server.Say("WRONG " + (name + (": " + (Text.FromInt(r.status) + (" and not " + (Text.FromInt(want) + (". " + r.explain))))))); Server.Say(Server.Load("server.txt")) END
+END Case;
+
+PROCEDURE Check(name: STRING; right: BOOLEAN);
+BEGIN INC(count); IF ~right THEN INC(wrong); Server.Say("WRONG " + name) END END Check;
+
+(* The hexadecimal digits of the exported secret, as the server prints them. *)
+PROCEDURE Hex(data: ARRAY OF BYTE): STRING;
+VAR text: STRING; i: INTEGER;
+  PROCEDURE Digit(value: INTEGER): STRING;
+  VAR c: CHAR;
+  BEGIN IF value < 10 THEN c := CHR(48 + value) ELSE c := CHR(55 + value) END; RETURN STR(c) END Digit;
+BEGIN
+  FOR i := 0 TO LEN(data) - 1 DO text := text + (Digit(data[i] DIV 16) + Digit(data[i] MOD 16)) END;
+  RETURN text
+END Hex;
+
+PROCEDURE main(): INTEGER;
+VAR o, plain, other: Session.Options; r: Result; none, get, long: BYTES; page, block: STRING; i: INTEGER; nothing: Certificates.List;
+BEGIN
+  Server.Prepare(roots); o.roots := roots; plain := o; get := BYTES("GET /big.txt HTTP/1.0\r\n\r\n"::bytes);
+  FOR i := 1 TO 1000 DO page := page + "The quick brown fox jumps over the lazy dog, and nobody counts it.\n" END;
+  Server.Save("big.txt", page + page);
+
+  (* Every cipher and every kind of key, with 134000 bytes on the way back. *)
+  Case("ChaCha20, Ed25519", "ed25519", "-WWW", "", Host, o, get, FALSE, Session.Ended, r); Check("all came", Text.EndsWith(r.reply, page + page)); Check("cipher", r.cipher = "TLS_CHACHA20_POLY1305_SHA256");
+  Case("AES-128", "p256", "-WWW -ciphersuites TLS_AES_128_GCM_SHA256", "", Host, o, get, FALSE, Session.Ended, r); Check("all came", Text.EndsWith(r.reply, page + page)); Check("cipher", r.cipher = "TLS_AES_128_GCM_SHA256");
+  Case("AES-256", "p384", "-WWW -ciphersuites TLS_AES_256_GCM_SHA384", "", Host, o, get, FALSE, Session.Ended, r); Check("all came", Text.EndsWith(r.reply, page + page)); Check("cipher", r.cipher = "TLS_AES_256_GCM_SHA384");
+  Case("RSA, SHA-256", "rsa", "-WWW -sigalgs RSA-PSS+SHA256", "", Host, o, get, FALSE, Session.Ended, r);
+  Case("RSA, SHA-384", "rsa", "-WWW -sigalgs RSA-PSS+SHA384", "", Host, o, get, FALSE, Session.Ended, r);
+  Case("RSA, SHA-512", "rsa", "-WWW -sigalgs RSA-PSS+SHA512", "", Host, o, get, FALSE, Session.Ended, r);
+  Case("by address", "ed25519", "-WWW", "", "127.0.0.1", o, get, FALSE, Session.Ended, r);
+
+  (* Forms of records and of the handshake. *)
+  Case("padding", "ed25519", "-WWW -record_padding 4096", "", Host, o, get, FALSE, Session.Ended, r); Check("all came", Text.EndsWith(r.reply, page + page));
+  Case("short records", "ed25519", "-WWW -max_send_frag 512", "", Host, o, get, FALSE, Session.Ended, r); Check("all came", Text.EndsWith(r.reply, page + page));
+  Case("retry with a cookie", "ed25519", "-WWW -stateless", "", Host, o, get, FALSE, Session.Ended, r);
+  Case("retry with AES-256", "ed25519", "-WWW -stateless -ciphersuites TLS_AES_256_GCM_SHA384", "", Host, o, get, FALSE, Session.Ended, r);
+  IF Server.Knows("X25519MLKEM768") THEN
+    Case("hybrid", "ed25519", "-WWW -groups X25519MLKEM768", "", Host, o, get, FALSE, Session.Ended, r); Check("all came", Text.EndsWith(r.reply, page + page)); Check("group", r.group = "X25519MLKEM768");
+    Case("hybrid with a cookie and AES-256", "ed25519", "-WWW -stateless -groups X25519MLKEM768 -ciphersuites TLS_AES_256_GCM_SHA384", "", Host, o, get, FALSE, Session.Ended, r); Check("group", r.group = "X25519MLKEM768")
+  ELSE Server.Say("skipped: this openssl does not know X25519MLKEM768") END;
+  Case("X25519", "ed25519", "-WWW -groups X25519", "", Host, o, get, FALSE, Session.Ended, r); Check("group", r.group = "x25519");
+  Case("P-256", "ed25519", "-WWW -groups P-256", "", Host, o, get, FALSE, Session.Ended, r); Check("group", r.group = "secp256r1"); Check("all came", Text.EndsWith(r.reply, page + page));
+  Case("P-256 with a cookie and AES-256", "p256", "-WWW -stateless -groups P-256 -ciphersuites TLS_AES_256_GCM_SHA384", "", Host, o, get, FALSE, Session.Ended, r); Check("all came", Text.EndsWith(r.reply, page + page));
+  Case("P-256 before X25519", "ed25519", "-WWW -groups P-256:X25519", "", Host, o, get, FALSE, Session.Ended, r);
+  Case("asks for a certificate", "ed25519", "-WWW -verify 1", "", Host, o, get, FALSE, Session.Ended, r);
+  Case("wants a certificate", "ed25519", "-WWW -Verify 1", "", Host, o, get, FALSE, Session.Refused, r);
+  Case("no compatibility", "ed25519", "-WWW -no_middlebox", "", Host, o, get, FALSE, Session.Ended, r);
+
+  (* Protocols. *)
+  o.protocols := "h2,http/1.1";
+  Case("protocol", "ed25519", "-WWW -alpn http/1.1,other", "", Host, o, get, FALSE, Session.Ended, r); Check("protocol", r.protocol = "http/1.1");
+  Case("server without protocols", "ed25519", "-WWW", "", Host, o, get, FALSE, Session.Ended, r); Check("no protocol", r.protocol = "");
+  Case("no common protocol", "ed25519", "-WWW -alpn other", "", Host, o, get, FALSE, Session.WrongProtocol, r); o := plain;
+
+  (* The exporter, on both sides. *)
+  Case("exporter", "ed25519", "-keymatexport EXPORTER-test -keymatexportlen 32", "", Host, o, BYTES("hello\n"::bytes), TRUE, Session.Ended, r);
+  Check("same secret", Text.Contains(Server.Load("server.txt"), Hex(r.secret))); Check("hello came", Text.Contains(Server.Load("server.txt"), "\nhello\n"));
+  Case("exporter with SHA-384", "ed25519", "-keymatexport EXPORTER-test -keymatexportlen 32 -ciphersuites TLS_AES_256_GCM_SHA384", "", Host, o, BYTES("hello\n"::bytes), TRUE, Session.Ended, r);
+  Check("same secret", Text.Contains(Server.Load("server.txt"), Hex(r.secret)));
+
+  (* New keys, asked for by the server. Q ends it without a word, and that must not look like a proper end. *)
+  FOR i := 1 TO 3000 DO block := block + "One line of many that go up to the server.\n" END; long := Text.Encode(block);
+  Case("upload", "ed25519", "-quiet", "", Host, o, long, TRUE, Session.Ended, r); Check("all went", Text.EndsWith(Server.Load("server.txt"), block));
+  Case("key updates", "ed25519", "", "sleep 2; echo first; sleep 1; echo K; sleep 1; echo second; sleep 1; echo k; sleep 1; echo third; sleep 1; echo K; sleep 1; echo fourth; sleep 1; echo Q", Host, o, BYTES("hello\n"::bytes), FALSE, Session.Truncated, r);
+  Check("four words", r.reply = "first\nsecond\nthird\nfourth\n");
+
+  (* What must not work. *)
+  Case("other host", "ed25519", "-WWW", "", "www.example.com", o, get, FALSE, Session.NotTrusted, r); Check("wrong host", r.trust = Certificates.WrongHost);
+  ASSERT(Certificates.LoadFile("p256.pem", other.roots, i) = Certificates.Ok);
+  Case("other root", "ed25519", "-WWW", "", Host, other, get, FALSE, Session.NotTrusted, r); Check("unknown issuer", r.trust = Certificates.UnknownIssuer);
+  Case("only TLS 1.2", "ed25519", "-WWW -tls1_2", "", Host, o, get, FALSE, Session.OldProtocol, r);
+  Case("only another group", "ed25519", "-WWW -groups P-521", "", Host, o, get, FALSE, Session.NoAgreement, r);
+  Case("only another key", "p521", "-WWW", "", Host, o, get, FALSE, Session.NoAgreement, r);
+
+  Server.Say(Text.FromInt(count) + (" checks, " + (Text.FromInt(wrong) + " wrong"))); ASSERT(wrong = 0);
+  roots := nothing; RETURN 0
+END main;
+END Main.

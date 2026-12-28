@@ -1,0 +1,1000 @@
+(** A client of TLS 1.3 without any network. Bytes from the server go in with Supply, bytes for the server come
+   out with Drain, and in between you read and write your own data. TLS.Stream does this with a TCP connection.
+
+     status := Session.Open(s, "www.example.org", options, Certificates.Now());
+     REPEAT
+       (* send what Drain gives, and Supply what arrives, until Ready(s) or a failure *)
+     UNTIL Session.Ready(s) OR ...
+
+   Nothing can be read or written before the server has proved with its certificate that it is this host. No
+   option changes that. REVOCATION OF CERTIFICATES IS NOT CHECKED, see TLS.Certificates.
+
+   A failure stays: every later call gives the same status, and the keys are gone. *)
+MODULE TLS.Session;
+IMPORT SYSTEM, Bytes, Managed := Bytes.Managed, Random := Crypto.Core.Random, Equal := Crypto.Core.Equal, Text,
+  KeyFiles := Crypto.Keys, Crypto.Ed25519, Crypto.ECDSA, Crypto.RSA, Certificates := TLS.Certificates,
+  N := TLS.Internal.Names, W := TLS.Internal.Wire, G := TLS.Internal.Groups, S := TLS.Internal.Schedule,
+  R := TLS.Internal.Records, M := TLS.Internal.Messages, P := TLS.Internal.Paths, C := TLS.Internal.Checks;
+
+CONST
+  (** Done, and the session goes on. *)
+  Ok* = 0;
+  (** Nothing can be done now: Drain, Supply or read first. The session goes on. *)
+  Again* = 1;
+  (** The server said that it is done, and everything has been read. *)
+  Ended* = 2;
+  (** The connection was cut before the server said that it is done. DATA MAY BE MISSING, and somebody on the way
+      may have wanted that. *)
+  Truncated* = 3;
+  (** Never opened, closed, or finished with writing. *)
+  Closed* = 4;
+
+  (* What Open refuses. Nothing is sent. *)
+  (** From Open: this variable holds an open session already. Nothing was changed. *)
+  Busy* = 5;
+  (** A mistake in the call. The session goes on as before. *)
+  InvalidRange* = 6;
+  (** From Open: the host is missing or malformed. Nothing was sent. *)
+  InvalidHost* = 7;
+  (** From Open: options.protocols is malformed or longer than MaxProtocols. Nothing was sent. *)
+  InvalidProtocols* = 8;
+  (** From Open: nobody has loaded anything into options.roots. A session does not ask the system by itself. From
+      TLS.Stream: the system has none of the files that this library knows. Nothing was sent. *)
+  NoRoots* = 9;
+  (** From Open: the system gives no random numbers. Nothing was sent. *)
+  NoRandom* = 10;
+  (** From Open: there is not enough memory. Nothing was sent. *)
+  NoMemory* = 11;
+
+  (* How a connection fails. *)
+  (** The connection failed: what answers does not speak TLS. Is it the right port? *)
+  NotTLS* = 12;
+  (** The connection failed: the server has only versions before TLS 1.3. *)
+  OldProtocol* = 13;
+  (** The connection failed: the server knows TLS 1.3, but somebody on the way made it choose less. *)
+  Downgraded* = 14;
+  (** The connection failed: there is no cipher, group or signature that both sides know. *)
+  NoAgreement* = 15;
+  (** The connection failed because of the certificate: Trust has the status of TLS.Certificates, and Explain a
+      sentence. *)
+  NotTrusted* = 16;
+  (** The connection failed: the server has not the key that OpenPinned wants. *)
+  WrongKey* = 17;
+  (** The connection failed: a proof or a record is wrong. Somebody changes the data, or a side is broken. *)
+  NotAuthentic* = 18;
+  (** The connection failed: the server knows none of options.protocols, or chose one that is not among them. *)
+  WrongProtocol* = 19;
+  (** The connection failed because the server gave up. Alert has its reason. *)
+  Refused* = 20;
+  (** The connection failed: the server broke the rules of TLS. *)
+  IllegalMessage* = 21;
+  (** The connection failed: the server sent more than MaxHandshake, MaxChain or MaxCookie allows. A limit of this
+      library, not always a mistake of the server. *)
+  TooLarge* = 22;
+  (** The connection failed: the server sent more records than MaxQuiet or MaxRecords allows. A limit of this
+      library. *)
+  TooMuch* = 23;
+  (** Only from TLS.Stream: the file with the authorities of the system is there, but cannot be used. No other file
+      is tried, and nobody is trusted. *)
+  BadRoots* = 24;
+  (** There is no connection: somebody has tried to load authorities into options.roots, but there is nothing in it.
+      Certificates.Fault tells why. The ones of the system are not used in their place. Nothing was sent. *)
+  NoOwnRoots* = 25;
+
+  (* Limits. LIMITS.md has the reasons. *)
+  (** Bytes of data in one record, and the most that one WriteSome takes. *)
+  MaxText* = R.MaxText;
+  (** The most bytes that Drain ever has to give at one time. *)
+  MaxWire* = 17664;   (* LIMITS.md#room-for-the-first-message *)
+  (** A limit: bytes of all messages from the server before data can flow. *)
+  MaxHandshake* = 131072;   (* LIMITS.md#messages-before-data *)
+  (** A limit: certificates from the server. *)
+  MaxChain* = 16;   (* LIMITS.md#certificates-from-the-server *)
+  (** A limit: bytes of the cookie that a server can ask to have back. *)
+  MaxCookie* = M.MaxCookie;
+  (** A limit: records in a row that bring no data. *)
+  MaxQuiet* = 256;   (* LIMITS.md#records-without-data *)
+  (** A limit: records from the server before data can flow. *)
+  MaxRecords* = 1024;   (* LIMITS.md#records-before-data *)
+  (** A limit: characters in options.protocols. *)
+  MaxProtocols* = M.MaxProtocols;
+  (** A limit: bytes that Export gives at one time. *)
+  MaxExport* = S.MaxExport;
+  (** A limit: characters in the label for Export. *)
+  MaxLabel* = S.MaxLabel;
+
+  (* What comes next from the server. *)
+  AwaitHello = 0; AwaitExtensions = 1; AwaitCertificate = 2; AwaitVerify = 3; AwaitFinished = 4; Running = 5;
+
+  Head = R.Head; MaxInput = Head + R.MaxPayload;
+
+TYPE
+  (** One connection. A copy means the same one: closing one closes all, and the others are then Closed. *)
+  Session* = RECORD id: INTEGER END;
+
+  (** roots: whom to trust. Load them straight into this field. They are needed, but not for OpenPinned.
+      protocols: what is spoken inside (ALPN), the best first, as "h2,http/1.1". If it is empty, nothing is said
+      about it. *)
+  Options* = RECORD
+    roots*: Certificates.List;    (* whom to trust; needed, but not for OpenPinned. Load them straight into this field *)
+    protocols*: STRING            (* ALPN: what is spoken inside, the best first, as "h2,http/1.1". Empty: nothing is said *)
+  END;
+
+  (* Only needed until the handshake is over, and freed then. *)
+  Hand = POINTER TO RECORD
+    offer: M.Offer; host: STRING; pinned: BOOLEAN; pin: ARRAY Ed25519.Size OF BYTE; now: INTEGER; roots: Certificates.List;
+    shares: G.Keys; transcript: S.Transcript;
+    retried, asked: BOOLEAN; suite: INTEGER;
+    key: BYTES; kind: INTEGER;    (* of the server *)
+    checking: BOOLEAN; check: C.Check; certificate: BYTES;     (* the message with the certificates, while they are being checked *)
+    (* All messages of the server as they came. The next one begins at from. They are not moved, or many small
+       records would cost the square of their number. *)
+    records, from, used: INTEGER; message: ARRAY MaxHandshake OF BYTE
+  END;
+
+  Handle = POINTER TO State;
+  State = RECORD
+    id: INTEGER; next: Handle;
+    phase, status, sent, received: INTEGER;     (* status: 0, or the failure that stays. sent, received: alerts, or -1 *)
+    now, about: INTEGER;                        (* the kind of the message that is being read, or -1, and the one that broke the rules *)
+    worked: BOOLEAN;                            (* this step has done something dear: a key agreement or a signature *)
+    hand: Hand;
+    reader, writer: R.Cipher; keys: S.Keys;
+    input: ARRAY MaxInput OF BYTE; have: INTEGER;
+    text: Bytes.Range;                          (* the part of input that is data nobody has read yet *)
+    output: ARRAY MaxWire OF BYTE; from, to: INTEGER;
+    late: ARRAY 5 OF BYTE; lateUsed, skip: INTEGER;   (* a message after the handshake. LIMITS.md#fixed-by-the-standard *)
+    owed, switched, heard: BOOLEAN;             (* a KeyUpdate; ChangeCipherSpec has gone out; anything arrived *)
+    ended, finished: BOOLEAN;                   (* CloseNotify came; ours went out *)
+    quiet, suite, group: INTEGER; protocol, trust: STRING; trustStatus: INTEGER; peer: BYTES
+  END;
+
+VAR sessions: Handle; lastId: INTEGER;
+
+(** Back to the beginning: no roots and no protocols. A new variable is like that already, so you do not need this
+    call, but for a variable that you use again. Never after loading: it empties options.roots and forgets that you
+    tried, which Open then calls NoRoots and TLS.Stream takes for the authorities of the system. *)
+PROCEDURE Defaults*(VAR options: Options);
+VAR none: Options;
+BEGIN options := none END Defaults;
+
+(** One sentence for people about a status. Explain knows more about a session. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF status = Ok THEN text := "The operation succeeded."
+  ELSIF status = Again THEN text := "Nothing can be done at the moment."
+  ELSIF status = Ended THEN text := "The server has sent everything and said so."
+  ELSIF status = Truncated THEN text := "The connection was cut before the server said that it was done."
+  ELSIF status = Closed THEN text := "The connection is closed."
+  ELSIF status = Busy THEN text := "The variable holds an open connection already."
+  ELSIF status = InvalidRange THEN text := "A range, a limit or a time makes no sense."
+  ELSIF status = InvalidHost THEN text := "This is not a well-formed host name or address."
+  ELSIF status = InvalidProtocols THEN text := "The list of protocols is malformed or too long."
+  ELSIF status = NoRoots THEN text := "There is no trusted certificate to begin with. Load some into options.roots, or install the certificates of the system."
+  ELSIF status = NoRandom THEN text := "The system gives no random numbers."
+  ELSIF status = NoMemory THEN text := "There is not enough memory."
+  ELSIF status = NotTLS THEN text := "What answers there does not speak TLS."
+  ELSIF status = OldProtocol THEN text := "The server does not support TLS 1.3."
+  ELSIF status = Downgraded THEN text := "Somebody on the way tried to force an older version of TLS."
+  ELSIF status = NoAgreement THEN text := "The server supports none of the ciphers, groups or signatures that are offered."
+  ELSIF status = NotTrusted THEN text := "The certificate of the server is not trusted."
+  ELSIF status = WrongKey THEN text := "The server does not have the expected key."
+  ELSIF status = NotAuthentic THEN text := "The data was changed on the way, or the server did not prove who it is."
+  ELSIF status = WrongProtocol THEN text := "The server speaks none of the protocols that were asked for."
+  ELSIF status = Refused THEN text := "The server gave up the connection."
+  ELSIF status = IllegalMessage THEN text := "The server broke the rules of TLS."
+  ELSIF status = TooLarge THEN text := "The server sent more than this library accepts before the connection is set up."
+  ELSIF status = BadRoots THEN text := "The file of certificates that this system trusts cannot be used. Repair it, or set options.roots."
+  ELSIF status = TooMuch THEN text := "The server sends more records with little or nothing in them than this library accepts."
+  ELSIF status = NoOwnRoots THEN text := "None of your own authorities could be loaded. The ones of the system are not used in their place."
+  ELSE text := "The status is not one of this library." END;
+  RETURN text
+END Describe;
+
+(* ---- Sessions and their numbers ---- *)
+
+PROCEDURE Find(id: INTEGER): Handle;
+VAR s: Handle;
+BEGIN
+  s := sessions; WHILE (s # NIL) & (s.id # id) DO s := s.next END;
+  RETURN s
+END Find;
+
+PROCEDURE DropHand(s: Handle);
+BEGIN IF s.hand # NIL THEN G.Wipe(s.hand.shares); FREE(s.hand); s.hand := NIL END
+END DropHand;
+
+(* Forget everything that could open or make a record. *)
+PROCEDURE Forget(s: Handle);
+BEGIN R.Wipe(s.reader); R.Wipe(s.writer); S.Wipe(s.keys); DropHand(s)
+END Forget;
+
+(** Close the session, whatever happened to it. Nothing is sent: call ShutdownWrite and Drain first to tell the server.
+   Does nothing to one that is not open. *)
+PROCEDURE Close*(VAR session: Session);
+VAR s, before: Handle;
+BEGIN
+  s := Find(session.id); session.id := 0;
+  IF s # NIL THEN
+    IF sessions = s THEN sessions := s.next
+    ELSE before := sessions; WHILE before.next # s DO before := before.next END; before.next := s.next END;
+    Forget(s); SYSTEM.WIPE(s.input); SYSTEM.WIPE(s.output); FREE(s)
+  END
+END Close;
+
+(* ---- Going out ---- *)
+
+(* Append a record with data to the output. There is always room: data is only taken when the output is empty, and
+   MaxWire leaves space for the few short records that may follow it. *)
+PROCEDURE Queue(s: Handle; kind: INTEGER; data: ARRAY OF BYTE; count: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  ASSERT(s.to + Head + count + 1 + R.Tag <= MaxWire);
+  R.Copy(data, 0, count, s.output, s.to + Head);
+  INC(s.to, R.Seal(s.writer, s.output, s.to, count, kind))
+END Queue;
+
+PROCEDURE SendAlert(s: Handle; alert: INTEGER);
+VAR data: ARRAY 2 OF BYTE;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN
+  IF alert # M.CloseNotify THEN s.sent := alert; data[0] := 2 ELSE data[0] := 1 END;
+  data[1] := alert; Queue(s, R.Alert, data, 2)
+END SendAlert;
+
+(* The session is over because of status. alert tells the server why, unless it is negative. *)
+PROCEDURE Fail(s: Handle; status, alert: INTEGER);
+BEGIN
+  IF s.status = Ok THEN
+    s.status := status; s.about := s.now;
+    IF (alert >= 0) & ~s.finished THEN SendAlert(s, alert) END;
+    Forget(s)
+  END
+END Fail;
+
+(* Protect what goes out with a new key, and tell the server so. Only when the output is empty. *)
+PROCEDURE UpdateWriter(s: Handle);
+VAR data: ARRAY 5 OF BYTE;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN
+  data[0] := M.KeyUpdate; data[3] := 1;   (* The last byte 0 asks for nothing in return. *)
+  Queue(s, R.Handshake, data, 5);
+  S.Renew(s.keys.size, s.keys.client); R.Load(s.writer, s.suite, s.keys.client); s.owed := FALSE
+END UpdateWriter;
+
+PROCEDURE SendHello(s: Handle);
+VAR w: W.Writer; at, count: INTEGER; part: ARRAY 4096 OF BYTE; i: INTEGER;   (* LIMITS.md#pieces-of-work *)
+BEGIN
+  M.PutClientHello(w, s.hand.offer, s.hand.shares); S.Add(s.hand.transcript, w.data, 0, w.used); at := 0;
+  WHILE at < w.used DO
+    count := w.used - at; IF count > LEN(part) THEN count := LEN(part) END;
+    FOR i := 0 TO count - 1 DO part[i] := w.data[at + i] END;
+    Queue(s, R.Handshake, part, count); INC(at, count)
+  END
+END SendHello;
+
+(* Some boxes on the way want to see this record of older versions. *)
+PROCEDURE SendSwitch(s: Handle);
+VAR one: ARRAY 1 OF BYTE;
+BEGIN IF ~s.switched THEN one[0] := 1; Queue(s, R.Switch, one, 1); s.switched := TRUE END
+END SendSwitch;
+
+(* ---- The messages of the server ---- *)
+
+PROCEDURE Frozen(data: ARRAY OF BYTE; start, count: INTEGER): BYTES;
+VAR part: Bytes.Range; value: BYTES;
+BEGIN
+  part.start := start; part.count := count; ASSERT(Managed.FreezeRange(data, LEN(data), part, value) = Managed.Ok);
+  RETURN value
+END Frozen;
+
+(* This message belongs to the handshake that both sides prove at its end. *)
+PROCEDURE Count(s: Handle; message: BYTES);
+VAR block: ARRAY 4096 OF BYTE; part: Bytes.Range;   (* LIMITS.md#pieces-of-work *)
+BEGIN
+  WHILE part.start < LEN(message) DO
+    part.count := LEN(message) - part.start; IF part.count > LEN(block) THEN part.count := LEN(block) END;
+    ASSERT(Managed.CopyFrom(message, part, block, 0)); S.Add(s.hand.transcript, block, 0, part.count); INC(part.start, part.count)
+  END
+END Count;
+
+PROCEDURE GetHello(s: Handle; message: BYTES);
+VAR hello: M.Hello; shared: G.Shared; hash: S.Secret; alert, count, status: INTEGER; h: Hand;
+BEGIN
+  h := s.hand; alert := M.ReadServerHello(message, h.offer, hello); status := IllegalMessage;
+  IF alert # 0 THEN
+    IF hello.marked THEN status := Downgraded ELSIF hello.old THEN status := OldProtocol END
+  ELSIF hello.retry THEN
+    IF h.retried THEN alert := M.UnexpectedMessage
+    ELSIF (hello.group # 0) & (~G.IsOffered(hello.group) OR G.Has(h.shares, hello.group)) THEN alert := M.IllegalParameter
+    ELSIF hello.cookie.count > MaxCookie THEN alert := M.IllegalParameter; status := TooLarge END
+  ELSIF h.retried & (hello.suite # h.suite) OR ~G.Has(h.shares, hello.group) THEN alert := M.IllegalParameter
+  ELSE
+    s.worked := TRUE; IF ~G.Agree(h.shares, hello.group, message, hello.share, shared, count) THEN alert := M.IllegalParameter END
+  END;
+  IF alert # 0 THEN Fail(s, status, alert)
+  ELSIF hello.retry THEN
+    h.retried := TRUE; h.suite := hello.suite; s.worked := TRUE;
+    S.Restart(h.transcript, R.HashSize(h.suite)); Count(s, message);
+    h.offer.cookie := W.Copy(message, hello.cookie);
+    IF (hello.group # 0) & ~G.Generate(h.shares, hello.group) THEN Fail(s, NoRandom, M.InternalError)
+    ELSE SendSwitch(s); SendHello(s) END
+  ELSE
+    s.suite := hello.suite; s.group := hello.group; Count(s, message); S.HashOf(h.transcript, R.HashSize(s.suite), hash);
+    S.Handshake(s.keys, R.HashSize(s.suite), shared, count, hash); G.Wipe(h.shares);
+    SendSwitch(s); R.Load(s.reader, s.suite, s.keys.server); R.Load(s.writer, s.suite, s.keys.client);
+    s.phase := AwaitExtensions
+  END;
+  SYSTEM.WIPE(shared)
+END GetHello;
+
+PROCEDURE GetExtensions(s: Handle; message: BYTES);
+VAR part: Bytes.Range; alert, errorAt: INTEGER; name: BYTES;
+BEGIN
+  alert := M.ReadExtensions(message, s.hand.offer, part);
+  IF alert # 0 THEN Fail(s, IllegalMessage, alert)
+  ELSE
+    IF part.count > 0 THEN name := W.Copy(message, part) END;
+    IF (part.count > 0) & ~M.IsAmong(name, s.hand.offer.protocols) THEN Fail(s, WrongProtocol, M.IllegalParameter)
+    ELSE
+      IF part.count > 0 THEN ASSERT(Text.Decode(name, s.protocol, errorAt) = 0) END;
+      Count(s, message); s.phase := AwaitCertificate
+    END
+  END
+END GetExtensions;
+
+PROCEDURE GetRequest(s: Handle; message: BYTES);
+VAR alert: INTEGER;
+BEGIN
+  alert := M.ReadRequest(message);
+  IF alert # 0 THEN Fail(s, IllegalMessage, alert) ELSE Count(s, message); s.hand.asked := TRUE END
+END GetRequest;
+
+PROCEDURE AlertFor(status: INTEGER): INTEGER;
+VAR alert: INTEGER;
+BEGIN
+  IF status = Certificates.Expired THEN alert := M.CertificateExpired
+  ELSIF status = Certificates.UnknownIssuer THEN alert := M.UnknownAuthority
+  ELSIF status = Certificates.Unsupported THEN alert := M.UnsupportedCertificate
+  ELSE alert := M.BadCertificate END;
+  RETURN alert
+END AlertFor;
+
+(* Is this the one key that is wanted? *)
+PROCEDURE IsPinned(h: Hand; c: Certificates.Certificate): BOOLEAN;
+VAR key: Ed25519.PublicKey; raw: BYTES; given: ARRAY Ed25519.Size OF BYTE; all: Bytes.Range; is: BOOLEAN;
+BEGIN
+  is := (c.keyKind = Certificates.Ed25519) & (KeyFiles.ReadEd25519Bytes(c.publicKey, key) = KeyFiles.Ok) & (Ed25519.ExportPublic(key, raw) = Ed25519.Ok);
+  IF is THEN all.count := LEN(raw); is := (LEN(raw) = LEN(given)) & Managed.CopyFrom(raw, all, given, 0) & Equal.Same(given, h.pin) END;
+  RETURN is
+END IsPinned;
+
+PROCEDURE GetCertificate(s: Handle; message: BYTES);
+VAR entries, part: Bytes.Range; chain: Certificates.List; c: Certificates.Certificate; alert, count, errorAt, trust: INTEGER; h: Hand; der: BYTES;
+BEGIN
+  h := s.hand; alert := M.ReadCertificate(message, entries); count := 0; trust := Certificates.Ok;
+  WHILE (alert = 0) & (trust = Certificates.Ok) & (entries.count > 0) & (count <= MaxChain) DO
+    alert := M.NextCertificate(message, entries, part);
+    IF (alert = 0) & (count < MaxChain) THEN
+      der := W.Copy(message, part); trust := Certificates.Add(der, chain, errorAt);
+      (* One entry is one certificate, and as DER. *)
+      IF (trust = Certificates.NoCertificate) OR (trust = Certificates.Ok) & ((Certificates.Count(chain) # count + 1) OR (der[0] # 48)) THEN trust := Certificates.Syntax END;
+      IF (count = 0) & (trust = Certificates.Ok) THEN s.peer := der END
+    END;
+    INC(count)
+  END;
+  IF alert # 0 THEN Fail(s, IllegalMessage, alert)
+  ELSIF count > MaxChain THEN Fail(s, TooLarge, M.BadCertificate)
+  ELSIF trust # Certificates.Ok THEN
+    s.trustStatus := trust; s.trust := "Certificate " + (Text.FromInt(count) + (" of the server is not usable. " + Certificates.Describe(trust)));
+    Fail(s, NotTrusted, AlertFor(trust))
+  ELSE
+    ASSERT(Certificates.Get(chain, 0, c)); h.kind := c.keyKind; h.key := c.publicKey;
+    IF ~h.pinned THEN C.Begin(h.check, chain, h.roots, h.host, Certificates.Server, h.now); h.checking := TRUE; h.certificate := message
+    ELSIF ~IsPinned(h, c) THEN Fail(s, WrongKey, M.BadCertificate)
+    ELSE Count(s, message); s.phase := AwaitVerify END
+  END
+END GetCertificate;
+
+(* Go on with checking the certificates, by one signature. *)
+PROCEDURE CheckChain(s: Handle);
+VAR h: Hand;
+BEGIN
+  h := s.hand; s.now := M.Certificate; s.worked := TRUE;
+  IF C.Advance(h.check) THEN
+    h.checking := FALSE; s.trustStatus := h.check.status; s.trust := h.check.sentence;
+    IF s.trustStatus # Certificates.Ok THEN Fail(s, NotTrusted, AlertFor(s.trustStatus))
+    ELSE Count(s, h.certificate); s.phase := AwaitVerify END
+  END
+END CheckChain;
+
+(* Did the owner of the certificate sign this handshake? 0, or the alert. *)
+PROCEDURE CheckProof(h: Hand; signed: BYTES; scheme: INTEGER; signature: BYTES): INTEGER;
+VAR ed: Ed25519.PublicKey; ec: ECDSA.PublicKey; rsa: RSA.PublicKey; way: INTEGER; fits, right: BOOLEAN; alert: INTEGER;
+BEGIN
+  right := FALSE;
+  IF h.kind = Certificates.Ed25519 THEN
+    fits := scheme = M.EdDSA; right := fits & (KeyFiles.ReadEd25519Bytes(h.key, ed) = KeyFiles.Ok) & (Ed25519.VerifyBytes(ed, signed, signature) = Ed25519.Ok)
+  ELSIF h.kind = Certificates.RSA THEN
+    fits := (scheme >= M.PSS256) & (scheme <= M.PSS512);
+    IF scheme = M.PSS256 THEN way := RSA.PS256 ELSIF scheme = M.PSS384 THEN way := RSA.PS384 ELSE way := RSA.PS512 END;
+    right := fits & (KeyFiles.ReadRSABytes(h.key, rsa) = KeyFiles.Ok) & (RSA.VerifyBytes(rsa, signed, signature, way) = RSA.Ok)
+  ELSE
+    (* The curve decides the hash, here and in ECDSA.VerifyBytes. *)
+    fits := (h.kind = Certificates.P256) & (scheme = M.ECDSA256) OR (h.kind = Certificates.P384) & (scheme = M.ECDSA384);
+    right := fits & (KeyFiles.ReadECDSABytes(h.key, ec) = KeyFiles.Ok) & (ECDSA.VerifyBytes(ec, signed, signature, ECDSA.DER) = ECDSA.Ok)
+  END;
+  IF ~fits THEN alert := M.IllegalParameter ELSIF ~right THEN alert := M.DecryptError ELSE alert := 0 END;
+  RETURN alert
+END CheckProof;
+
+PROCEDURE GetVerify(s: Handle; message: BYTES);
+VAR part: Bytes.Range; scheme, alert, i: INTEGER; hash: S.Secret; w: W.Writer;
+BEGIN
+  alert := M.ReadVerify(message, scheme, part);
+  IF alert # 0 THEN Fail(s, IllegalMessage, alert)
+  ELSE
+    S.HashOf(s.hand.transcript, s.keys.size, hash);
+    FOR i := 1 TO 64 DO W.Put(w, 32, 1) END;   (* LIMITS.md#fixed-by-the-standard *)
+    W.PutArray(w, "TLS 1.3, server CertificateVerify"::bytes); W.Put(w, 0, 1);
+    FOR i := 0 TO s.keys.size - 1 DO W.Put(w, hash[i], 1) END;
+    s.worked := TRUE; alert := CheckProof(s.hand, Frozen(w.data, 0, w.used), scheme, W.Copy(message, part));
+    IF alert = M.IllegalParameter THEN Fail(s, IllegalMessage, alert) ELSIF alert # 0 THEN Fail(s, NotAuthentic, alert)
+    ELSE Count(s, message); s.phase := AwaitFinished END
+  END
+END GetVerify;
+
+(* Put the head of a message before its count bytes, count it into the transcript and send it. *)
+PROCEDURE SendMessage(s: Handle; kind: INTEGER; body: ARRAY OF BYTE; count: INTEGER);
+VAR data: ARRAY 4 + S.Most OF BYTE; i: INTEGER;
+BEGIN
+  data[0] := kind; data[3] := count; FOR i := 0 TO count - 1 DO data[4 + i] := body[i] END;
+  S.Add(s.hand.transcript, data, 0, 4 + count); Queue(s, R.Handshake, data, 4 + count)
+END SendMessage;
+
+PROCEDURE GetFinished(s: Handle; message: BYTES);
+VAR hash, proof, given: S.Secret; i: INTEGER; none: ARRAY 4 OF BYTE; right: BOOLEAN; client: S.Secret; h: Hand;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN
+  h := s.hand; right := LEN(message) = 4 + s.keys.size;
+  IF ~right THEN Fail(s, IllegalMessage, M.DecodeError)
+  ELSE
+    S.HashOf(h.transcript, s.keys.size, hash); S.Finished(s.keys.size, s.keys.server, hash, proof);
+    FOR i := 0 TO s.keys.size - 1 DO given[i] := message[4 + i] END;
+    right := Equal.Same(proof, given); SYSTEM.WIPE(proof);
+    IF ~right THEN Fail(s, NotAuthentic, M.DecryptError)
+    ELSE
+      Count(s, message); S.HashOf(h.transcript, s.keys.size, hash);
+      client := s.keys.client; S.Application(s.keys, hash);
+      IF h.asked THEN SendMessage(s, M.Certificate, none, 4) END;     (* an empty list of certificates. LIMITS.md#fixed-by-the-standard *)
+      S.HashOf(h.transcript, s.keys.size, hash); S.Finished(s.keys.size, client, hash, proof);
+      SendMessage(s, M.Finished, proof, s.keys.size); SYSTEM.WIPE(proof); SYSTEM.WIPE(client);
+      R.Load(s.reader, s.suite, s.keys.server); R.Load(s.writer, s.suite, s.keys.client);
+      s.phase := Running; DropHand(s)
+    END
+  END
+END GetFinished;
+
+(* May a message of this kind come now? *)
+PROCEDURE Expected(s: Handle; kind: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  CASE s.phase OF
+    AwaitHello: ok := kind = M.ServerHello
+  | AwaitExtensions: ok := kind = M.Extensions
+  | AwaitCertificate: ok := (kind = M.Certificate) OR (kind = M.Request) & ~s.hand.asked
+  | AwaitVerify: ok := kind = M.Verify
+  | AwaitFinished: ok := kind = M.Finished
+  | Running: ok := (kind = M.Ticket) OR (kind = M.KeyUpdate)
+  END;
+  RETURN ok
+END Expected;
+
+(* How long the next message of the handshake is, with its head. 0 if it is not whole yet. *)
+PROCEDURE NextSize(h: Hand): INTEGER;
+VAR size, at: INTEGER;
+BEGIN
+  size := 0; at := h.from;
+  IF h.used - at >= 4 THEN   (* LIMITS.md#fixed-by-the-standard *)
+    size := 4 + (h.message[at + 1]*256 + h.message[at + 2])*256 + h.message[at + 3];
+    IF (size <= MaxHandshake) & (size > h.used - at) THEN size := 0 END
+  END;
+  RETURN size
+END NextSize;
+
+(* Has the server sent something that can be worked on without another byte from it? *)
+PROCEDURE HasWork(s: Handle): BOOLEAN;
+VAR has: BOOLEAN;
+BEGIN
+  has := FALSE; IF (s.status = Ok) & (s.hand # NIL) THEN has := s.hand.checking OR (NextSize(s.hand) > 0) END;
+  RETURN has
+END HasWork;
+
+(* Read the messages of the handshake that are whole, until something dear was done or there are no more. *)
+PROCEDURE Work(s: Handle);
+VAR h: Hand; count, phase: INTEGER; message: BYTES;
+BEGIN
+  WHILE ~s.worked & HasWork(s) DO
+    h := s.hand;
+    IF h.checking THEN CheckChain(s)
+    ELSE
+      s.now := h.message[h.from]; count := NextSize(h);
+      IF ~Expected(s, s.now) THEN Fail(s, IllegalMessage, M.UnexpectedMessage)
+      ELSIF count > MaxHandshake THEN Fail(s, TooLarge, M.DecodeError)
+      ELSE
+        message := Frozen(h.message, h.from, count); INC(h.from, count); phase := s.phase;
+        (* The key changes after these two, and a second ClientHello must go out before the next message. *)
+        IF ((phase = AwaitHello) OR (phase = AwaitFinished)) & (h.used > h.from) THEN Fail(s, IllegalMessage, M.UnexpectedMessage)
+        ELSIF phase = AwaitHello THEN GetHello(s, message)
+        ELSIF phase = AwaitExtensions THEN GetExtensions(s, message)
+        ELSIF phase = AwaitVerify THEN GetVerify(s, message)
+        ELSIF phase = AwaitFinished THEN GetFinished(s, message)
+        ELSIF message[0] = M.Request THEN GetRequest(s, message)
+        ELSE GetCertificate(s, message) END
+      END
+    END
+  END;
+  s.now := -1
+END Work;
+
+(* A part of the handshake. All messages of it are kept until they are whole. *)
+PROCEDURE TakeHandshake(s: Handle; text: Bytes.Range);
+VAR h: Hand;
+BEGIN
+  h := s.hand;
+  IF text.count > MaxHandshake - h.used THEN Fail(s, TooLarge, M.DecodeError)
+  ELSE
+    s.quiet := 0;       (* MaxRecords is the limit here. *)
+    R.Copy(s.input, text.start, text.count, h.message, h.used); INC(h.used, text.count);
+    (* The first byte of a message tells already whether it may come now. *)
+    s.now := h.message[h.from]; IF ~Expected(s, s.now) THEN Fail(s, IllegalMessage, M.UnexpectedMessage) END;
+    Work(s)
+  END
+END TakeHandshake;
+
+(* Messages after the handshake. Tickets are for resuming, which is not supported, so they are passed over. *)
+PROCEDURE TakeLate(s: Handle; all: Bytes.Range);
+VAR text: Bytes.Range; count: INTEGER;
+BEGIN
+  text := all;
+  WHILE (s.status = Ok) & (text.count > 0) DO
+    IF s.skip > 0 THEN
+      count := s.skip; IF count > text.count THEN count := text.count END;
+      INC(text.start, count); DEC(text.count, count); DEC(s.skip, count)
+    ELSE
+      s.late[s.lateUsed] := s.input[text.start]; INC(s.lateUsed); INC(text.start); DEC(text.count);
+      s.now := s.late[0]; IF ~Expected(s, s.late[0]) THEN Fail(s, IllegalMessage, M.UnexpectedMessage)
+      ELSIF s.lateUsed = 4 THEN
+        count := (s.late[1]*256 + s.late[2])*256 + s.late[3];
+        IF s.late[0] = M.Ticket THEN s.lateUsed := 0;
+          IF count > MaxHandshake THEN Fail(s, TooLarge, M.DecodeError) ELSE s.skip := count END
+        ELSIF count # 1 THEN Fail(s, IllegalMessage, M.DecodeError) END
+      ELSIF s.lateUsed = 5 THEN
+        s.lateUsed := 0;
+        IF s.late[4] > 1 THEN Fail(s, IllegalMessage, M.IllegalParameter)
+        ELSIF text.count > 0 THEN Fail(s, IllegalMessage, M.UnexpectedMessage)
+        ELSE
+          S.Renew(s.keys.size, s.keys.server); R.Load(s.reader, s.suite, s.keys.server);
+          IF s.late[4] = 1 THEN s.owed := TRUE END
+        END
+      END
+    END
+  END;
+  s.now := -1
+END TakeLate;
+
+(* Has a message begun that is not whole yet? Then nothing else may come between. *)
+PROCEDURE InMessage(s: Handle): BOOLEAN;
+VAR is: BOOLEAN;
+BEGIN
+  IF s.hand # NIL THEN is := s.hand.used > s.hand.from ELSE is := (s.lateUsed > 0) OR (s.skip > 0) END;
+  RETURN is
+END InMessage;
+
+PROCEDURE TakeAlert(s: Handle; text: Bytes.Range);
+VAR alert: INTEGER;
+BEGIN
+  IF text.count # 2 THEN Fail(s, IllegalMessage, M.DecodeError)
+  ELSE
+    alert := s.input[text.start + 1];
+    IF (alert = M.CloseNotify) OR (alert = M.UserCanceled) THEN
+      IF InMessage(s) THEN Fail(s, IllegalMessage, M.UnexpectedMessage)
+      ELSIF alert = M.UserCanceled THEN
+      ELSIF s.phase = Running THEN s.ended := TRUE; R.Wipe(s.reader); SYSTEM.WIPE(s.keys.server)
+      ELSE s.received := alert; Fail(s, Refused, -1) END
+    ELSE
+      s.received := alert;
+      IF alert = M.ProtocolVersion THEN Fail(s, OldProtocol, -1)
+      ELSIF (s.phase = AwaitHello) & ((alert = M.HandshakeFailure) OR (alert = M.InsufficientSecurity)) THEN Fail(s, NoAgreement, -1)
+      ELSIF alert = M.NoProtocol THEN Fail(s, WrongProtocol, -1)
+      ELSE Fail(s, Refused, -1) END
+    END
+  END
+END TakeAlert;
+
+(* A whole record is in input. *)
+PROCEDURE TakeRecord(s: Handle);
+VAR text: Bytes.Range; outer, kind, count: INTEGER;
+BEGIN
+  count := s.have - Head; outer := s.input[0]; kind := outer; text.start := Head; text.count := count; s.have := 0; INC(s.quiet);
+  IF s.hand # NIL THEN INC(s.hand.records); IF s.hand.records > MaxRecords THEN Fail(s, TooMuch, M.UnexpectedMessage) END END;
+  IF s.status # Ok THEN
+  ELSIF outer = R.Switch THEN
+    IF (s.phase = Running) OR InMessage(s) OR (count # 1) OR (s.input[Head] # 1) THEN Fail(s, IllegalMessage, M.UnexpectedMessage) END
+  ELSE
+    IF s.reader.suite = 0 THEN
+      IF kind = R.Data THEN Fail(s, IllegalMessage, M.UnexpectedMessage) END
+    ELSIF outer # R.Data THEN Fail(s, IllegalMessage, M.UnexpectedMessage)
+    ELSIF count <= R.Tag THEN Fail(s, NotAuthentic, M.BadRecord)
+    ELSIF ~R.Open(s.reader, s.input, count, kind, text) THEN Fail(s, NotAuthentic, M.BadRecord)
+    (* Section 5.2: with its kind and its padding, too. *)
+    ELSIF count - R.Tag > MaxText + 1 THEN Fail(s, IllegalMessage, M.RecordOverflow) END;
+    IF s.status # Ok THEN
+    ELSIF kind = R.Alert THEN TakeAlert(s, text)
+    ELSIF kind = R.Handshake THEN
+      IF text.count = 0 THEN Fail(s, IllegalMessage, M.UnexpectedMessage) ELSIF s.hand # NIL THEN TakeHandshake(s, text) ELSE TakeLate(s, text) END
+    ELSIF (kind # R.Data) OR (s.phase # Running) OR InMessage(s) THEN Fail(s, IllegalMessage, M.UnexpectedMessage)
+    ELSIF text.count > 0 THEN s.text := text; s.quiet := 0 END
+  END;
+  IF (s.status = Ok) & (s.quiet > MaxQuiet) THEN Fail(s, TooMuch, M.UnexpectedMessage) END
+END TakeRecord;
+
+(* The first five bytes of a record are in input. *)
+PROCEDURE CheckHead(s: Handle);
+VAR count: INTEGER;
+BEGIN
+  count := s.input[3]*256 + s.input[4];
+  IF ~s.heard & ((s.input[0] < R.Switch) OR (s.input[0] > R.Data) OR (s.input[1] # 3)) THEN Fail(s, NotTLS, -1)
+  ELSIF (s.input[0] < R.Switch) OR (s.input[0] > R.Data) THEN Fail(s, IllegalMessage, M.UnexpectedMessage)
+  ELSIF (count > R.MaxPayload) OR (count > MaxText) & ((s.reader.suite = 0) OR (s.input[0] # R.Data)) THEN Fail(s, IllegalMessage, M.RecordOverflow)
+  ELSIF count = 0 THEN Fail(s, IllegalMessage, M.UnexpectedMessage) END;
+  s.heard := TRUE
+END CheckHead;
+
+(* ---- Opening ---- *)
+
+(* "h2,http/1.1" as TLS writes it. *)
+PROCEDURE ReadProtocols(text: STRING; VAR protocols: BYTES): BOOLEAN;
+VAR w: W.Writer; data: BYTES; i, at: INTEGER; ok: BOOLEAN;
+BEGIN
+  data := Text.Encode(text); ok := LEN(data) <= MaxProtocols;
+  IF ok & (LEN(data) > 0) THEN
+    at := W.Begin(w, 1);
+    FOR i := 0 TO LEN(data) DO
+      IF i < LEN(data) THEN ok := ok & (data[i] >= 32) END;
+      IF (i = LEN(data)) OR (data[i] = ORD(",")) THEN
+        ok := ok & (w.used - at > 1) & (w.used - at <= 256);   (* LIMITS.md#fixed-by-the-standard *)
+        IF ok THEN W.End(w, at, 1) END;
+        IF i < LEN(data) THEN at := W.Begin(w, 1) END
+      ELSE W.Put(w, data[i], 1) END
+    END;
+    IF ok THEN protocols := Frozen(w.data, 0, w.used) END
+  END;
+  RETURN ok
+END ReadProtocols;
+
+PROCEDURE Start(VAR session: Session; host: STRING; options: Options; now: INTEGER; pinned: BOOLEAN; pin: ARRAY OF BYTE): INTEGER;
+VAR s: Handle; h: Hand; name: N.Host; status, i: INTEGER; protocols: BYTES;
+BEGIN
+  s := NIL; h := NIL;
+  IF Find(session.id) # NIL THEN status := Busy
+  ELSIF ~N.ReadHost(host, name) & ~(pinned & (host = "")) THEN status := InvalidHost
+  ELSIF ~ReadProtocols(options.protocols, protocols) THEN status := InvalidProtocols
+  ELSIF ~pinned & (Certificates.Count(options.roots) = 0) THEN IF P.IsOwn(options.roots) THEN status := NoOwnRoots ELSE status := NoRoots END
+  ELSE
+    NEW(s); IF s # NIL THEN NEW(h) END;
+    IF (s = NIL) OR (h = NIL) THEN status := NoMemory
+    ELSIF (Random.Fill(h.offer.random) # Random.Ok) OR (Random.Fill(h.offer.session) # Random.Ok) OR ~G.Start(h.shares) THEN status := NoRandom
+    ELSE
+      IF ~name.address THEN h.offer.host := name.name END;     (* An address is never sent as a name: RFC 6066. *)
+      h.offer.protocols := protocols; h.host := host; h.now := now; h.pinned := pinned;
+      IF pinned THEN FOR i := 0 TO LEN(h.pin) - 1 DO h.pin[i] := pin[i] END ELSE h.roots := options.roots END;
+      s.hand := h; s.sent := -1; s.received := -1; s.now := -1; s.about := -1; S.Start(h.transcript); SendHello(s);
+      INC(lastId); s.id := lastId; s.next := sessions; sessions := s; session.id := s.id; status := Ok
+    END;
+    IF status # Ok THEN
+      IF h # NIL THEN G.Wipe(h.shares); FREE(h) END;
+      IF s # NIL THEN FREE(s) END
+    END
+  END;
+  RETURN status
+END Start;
+
+(** Begin a connection to host, a name or a numeric address, which the certificate of the server must be for. now is
+   the time in seconds since 1970, as Certificates.Now gives it. Drain then has the first bytes for the server.
+   On failure session stays as it was. *)
+PROCEDURE Open*(VAR session: Session; host: STRING; options: Options; now: INTEGER): INTEGER;
+VAR none: ARRAY 1 OF BYTE;
+BEGIN RETURN Start(session, host, options, now, FALSE, none) END Open;
+
+(** Begin a connection to the one server that has this key, and nobody else. Use it when you know the key from a
+    safe place.
+    The certificate of the server only carries the key: ITS ISSUER, NAMES AND DATES ARE NOT LOOKED AT, and
+    options.roots does not count. host may be empty. If not, it is told to the server, and it is not checked.
+    Another key gives WrongKey. *)
+PROCEDURE OpenPinned*(VAR session: Session; key: Ed25519.PublicKey; host: STRING; options: Options): INTEGER;
+VAR raw: BYTES; pin: ARRAY Ed25519.Size OF BYTE; all: Bytes.Range; status: INTEGER;
+BEGIN
+  IF Ed25519.ExportPublic(key, raw) # Ed25519.Ok THEN status := WrongKey
+  ELSE all.count := LEN(raw); ASSERT(Managed.CopyFrom(raw, all, pin, 0)); status := Start(session, host, options, 0, TRUE, pin) END;
+  RETURN status
+END OpenPinned;
+
+(* ---- The side of the network ---- *)
+
+(** Supply in small steps, for a program that must not stand still: after one key agreement or one signature it returns,
+   with n bytes taken. more says that there is something to go on with that needs no other bytes. Then call this again before you wait
+   for the network, with what is left, or with count = 0. Otherwise as Supply. *)
+PROCEDURE SupplySome*(VAR session: Session; wire: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER; VAR more: BOOLEAN): INTEGER;
+VAR s: Handle; status, need, some: INTEGER;
+BEGIN
+  n := 0; more := FALSE; s := Find(session.id);
+  IF s = NIL THEN status := Closed
+  ELSIF ~Bytes.ValidRange(LEN(wire), start, count) THEN status := InvalidRange
+  ELSE
+    s.worked := FALSE; Work(s);
+    WHILE (n < count) & (s.status = Ok) & (s.text.count = 0) & ~s.ended & ~s.worked DO
+      IF s.have < Head THEN need := Head ELSE need := Head + s.input[3]*256 + s.input[4] END;
+      some := need - s.have; IF some > count - n THEN some := count - n END;
+      R.Copy(wire, start + n, some, s.input, s.have);
+      INC(s.have, some); INC(n, some);
+      IF (s.have = Head) & (need = Head) THEN CheckHead(s) ELSIF s.have = need THEN TakeRecord(s) END
+    END;
+    status := s.status; more := HasWork(s);
+    IF s.ended & (s.text.count = 0) THEN n := count     (* What comes after the end does not count. *)
+    ELSIF (status = Ok) & (n = 0) & (count > 0) & ~s.worked THEN status := Again END
+  END;
+  RETURN status
+END SupplySome;
+
+(** Bytes from the server. n of them were taken. That can be fewer than count when data waits to be read: ReadSome
+   first, and then supply the rest. Otherwise Ok, Again if nothing was taken for that reason, or the failure. *)
+PROCEDURE Supply*(VAR session: Session; wire: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
+VAR status, some: INTEGER; more: BOOLEAN;
+BEGIN
+  status := SupplySome(session, wire, start, count, n, more);
+  WHILE (status = Ok) & (more OR (n < count)) DO
+    status := SupplySome(session, wire, start + n, count - n, some, more); INC(n, some)
+  END;
+  IF (status = Again) & (n > 0) THEN status := Ok END;
+  RETURN status
+END Supply;
+
+(** The network has ended, and all it gave was supplied. Ended if the server had said that it is done, otherwise
+   Truncated: somebody may have cut off the rest. Data that has arrived can still be read. *)
+PROCEDURE Cut*(VAR session: Session): INTEGER;
+VAR s: Handle; status: INTEGER;
+BEGIN
+  s := Find(session.id);
+  IF s = NIL THEN status := Closed
+  ELSIF s.ended THEN status := Ended
+  ELSE Fail(s, Truncated, -1); status := s.status END;
+  RETURN status
+END Cut;
+
+(** Is there anything for the server? *)
+PROCEDURE Sending*(session: Session): BOOLEAN;
+VAR s: Handle; is: BOOLEAN;
+BEGIN
+  s := Find(session.id); is := FALSE;
+  IF s # NIL THEN is := (s.to > s.from) OR s.owed & (s.status = Ok) & ~s.finished END;
+  RETURN is
+END Sending;
+
+(** Bytes for the server, n of them, at most count. Ok, also with n = 0. After a failure they tell the server why, so
+   send them if you can. *)
+PROCEDURE Drain*(VAR session: Session; VAR wire: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
+VAR s: Handle; status, i: INTEGER;
+BEGIN
+  n := 0; s := Find(session.id);
+  IF s = NIL THEN status := Closed
+  ELSIF ~Bytes.ValidRange(LEN(wire), start, count) THEN status := InvalidRange
+  ELSE
+    status := Ok;
+    IF (s.to = 0) & s.owed & (s.status = Ok) & ~s.finished THEN UpdateWriter(s) END;
+    n := s.to - s.from; IF n > count THEN n := count END;
+    R.Copy(s.output, s.from, n, wire, start);
+    INC(s.from, n); IF s.from = s.to THEN s.from := 0; s.to := 0 END
+  END;
+  RETURN status
+END Drain;
+
+(* ---- Your side ---- *)
+
+(** TRUE once the server has proved who it is, and data can be read and written. *)
+PROCEDURE Ready*(session: Session): BOOLEAN;
+VAR s: Handle; is: BOOLEAN;
+BEGIN
+  s := Find(session.id); is := FALSE;
+  IF s # NIL THEN is := (s.phase = Running) & (s.status = Ok) END;
+  RETURN is
+END Ready;
+
+(** Data from the server, n bytes, at least one and at most count. Again if there is none now, Ended after the last,
+   and Truncated if there may have been more. *)
+PROCEDURE ReadSome*(VAR session: Session; VAR data: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
+VAR s: Handle; status, i: INTEGER;
+BEGIN
+  n := 0; s := Find(session.id);
+  IF s = NIL THEN status := Closed
+  ELSIF ~Bytes.ValidRange(LEN(data), start, count) THEN status := InvalidRange
+  ELSIF count = 0 THEN status := s.status
+  ELSIF s.text.count > 0 THEN
+    status := Ok; n := s.text.count; IF n > count THEN n := count END;
+    R.Copy(s.input, s.text.start, n, data, start);
+    INC(s.text.start, n); DEC(s.text.count, n)
+  ELSIF s.status # Ok THEN status := s.status
+  ELSIF s.ended THEN status := Ended
+  ELSE status := Again END;
+  RETURN status
+END ReadSome;
+
+(** Has ReadSome something to say at once, data or the end or a failure? Then do not wait for the network. *)
+PROCEDURE Waiting*(session: Session): BOOLEAN;
+VAR s: Handle; is: BOOLEAN;
+BEGIN
+  s := Find(session.id); is := TRUE;
+  IF s # NIL THEN is := (s.text.count > 0) OR (s.status # Ok) OR s.ended END;
+  RETURN is
+END Waiting;
+
+(** Data for the server. n of the count bytes were taken, at most MaxText, and are protected and ready for Drain.
+   Again, with n = 0, before the session is Ready and while Drain still has something. *)
+PROCEDURE WriteSome*(VAR session: Session; data: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
+VAR s: Handle; status, i: INTEGER;
+BEGIN
+  n := 0; s := Find(session.id);
+  IF s = NIL THEN status := Closed
+  ELSIF ~Bytes.ValidRange(LEN(data), start, count) THEN status := InvalidRange
+  ELSIF s.status # Ok THEN status := s.status
+  ELSIF s.finished THEN status := Closed
+  ELSIF count = 0 THEN status := Ok
+  ELSIF (s.phase # Running) OR (s.to > 0) THEN status := Again
+  ELSE
+    IF s.owed OR (s.writer.sequence >= R.MaxRecords) THEN UpdateWriter(s) END;
+    n := count; IF n > MaxText THEN n := MaxText END;
+    R.Copy(data, start, n, s.output, s.to + Head);
+    INC(s.to, R.Seal(s.writer, s.output, s.to, n, R.Data)); status := Ok
+  END;
+  RETURN status
+END WriteSome;
+
+(** Tell the server that nothing more comes. Send what Drain gives. You can still read until Ended. Before the session
+   is Ready this gives it up: every later call says Closed. *)
+PROCEDURE ShutdownWrite*(VAR session: Session): INTEGER;
+VAR s: Handle; status: INTEGER;
+BEGIN
+  s := Find(session.id);
+  IF s = NIL THEN status := Closed
+  ELSE
+    status := s.status;
+    IF (status = Ok) & ~s.finished THEN SendAlert(s, M.CloseNotify); s.finished := TRUE;
+      IF s.phase # Running THEN s.status := Closed; Forget(s) ELSE R.Wipe(s.writer); SYSTEM.WIPE(s.keys.client) END
+    END
+  END;
+  RETURN status
+END ShutdownWrite;
+
+(* ---- What is known ---- *)
+
+(** Ok, or the failure that stays. Closed for a session that is not open. *)
+PROCEDURE Status*(session: Session): INTEGER;
+VAR s: Handle; status: INTEGER;
+BEGIN
+  s := Find(session.id); IF s = NIL THEN status := Closed ELSE status := s.status END;
+  RETURN status
+END Status;
+
+(** Which of options.protocols the server chose. Empty if it chose none: then it is up to you to go on or not. *)
+PROCEDURE Protocol*(session: Session): STRING;
+VAR s: Handle; text: STRING;
+BEGIN s := Find(session.id); IF s # NIL THEN IF s.phase = Running THEN text := s.protocol END END; RETURN text END Protocol;
+
+(** How both sides agreed on the secret, by its official name. Empty before the session is Ready. *)
+PROCEDURE Group*(session: Session): STRING;
+VAR s: Handle; text: STRING;
+BEGIN
+  s := Find(session.id);
+  IF s # NIL THEN
+    IF s.phase # Running THEN
+    ELSIF s.group = G.Hybrid THEN text := "X25519MLKEM768" ELSIF s.group = G.X25519 THEN text := "x25519"
+    ELSE text := "secp256r1" END
+  END;
+  RETURN text
+END Group;
+
+(** The cipher, by its official name. Empty before the session is Ready. *)
+PROCEDURE Cipher*(session: Session): STRING;
+VAR s: Handle; text: STRING;
+BEGIN
+  s := Find(session.id);
+  IF s # NIL THEN
+    IF s.phase # Running THEN
+    ELSIF s.suite = R.AES128 THEN text := "TLS_AES_128_GCM_SHA256" ELSIF s.suite = R.AES256 THEN text := "TLS_AES_256_GCM_SHA384"
+    ELSE text := "TLS_CHACHA20_POLY1305_SHA256" END
+  END;
+  RETURN text
+END Cipher;
+
+(** The status of TLS.Certificates for the certificates of the server. *)
+PROCEDURE Trust*(session: Session): INTEGER;
+VAR s: Handle; status: INTEGER;
+BEGIN s := Find(session.id); status := Certificates.NoCertificate; IF s # NIL THEN IF s.trust # "" THEN status := s.trustStatus END END; RETURN status END Trust;
+
+(** The number of the last alert that was received, or if there was none, sent. -1 without any. *)
+PROCEDURE Alert*(session: Session): INTEGER;
+VAR s: Handle; alert: INTEGER;
+BEGIN
+  s := Find(session.id); alert := -1;
+  IF s # NIL THEN alert := s.received; IF alert < 0 THEN alert := s.sent END END;
+  RETURN alert
+END Alert;
+
+(** The certificate of the server. FALSE before the session is Ready, because until then anyone could have sent it. *)
+PROCEDURE Peer*(session: Session; VAR certificate: Certificates.Certificate): BOOLEAN;
+VAR s: Handle; list: Certificates.List; errorAt: INTEGER; has: BOOLEAN;
+BEGIN
+  s := Find(session.id); has := FALSE;
+  IF s # NIL THEN
+    has := (s.phase = Running) & (Certificates.Add(s.peer, list, errorAt) = Certificates.Ok) & Certificates.Get(list, 0, certificate)
+  END;
+  RETURN has
+END Peer;
+
+(** Fill secret with bytes that only the two ends of this session can know, by the exporter of RFC 8446 with this label
+   and without a context. For protocols that tie a login to the connection. *)
+PROCEDURE Export*(session: Session; label: STRING; VAR secret: ARRAY OF BYTE): INTEGER;
+VAR s: Handle; name: BYTES; block: ARRAY MaxLabel OF BYTE; all: Bytes.Range; status: INTEGER;
+BEGIN
+  s := Find(session.id); name := Text.Encode(label);
+  IF s = NIL THEN status := Closed
+  ELSIF (LEN(name) = 0) OR (LEN(name) > MaxLabel) OR (LEN(secret) = 0) OR (LEN(secret) > MaxExport) THEN status := InvalidRange
+  ELSIF s.status # Ok THEN status := s.status
+  ELSIF s.phase # Running THEN status := Again
+  ELSE
+    all.count := LEN(name); ASSERT(Managed.CopyFrom(name, all, block, 0));
+    S.Export(s.keys, block, all.count, secret); status := Ok
+  END;
+  RETURN status
+END Export;
+
+PROCEDURE AlertName(alert: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF alert = M.UnexpectedMessage THEN text := "unexpected message" ELSIF alert = M.BadRecord THEN text := "bad record"
+  ELSIF alert = M.HandshakeFailure THEN text := "handshake failure" ELSIF alert = M.IllegalParameter THEN text := "illegal parameter"
+  ELSIF alert = M.DecodeError THEN text := "decode error" ELSIF alert = M.DecryptError THEN text := "decrypt error"
+  ELSIF alert = M.ProtocolVersion THEN text := "protocol version" ELSIF alert = M.InsufficientSecurity THEN text := "insufficient security"
+  ELSIF alert = M.InternalError THEN text := "internal error" ELSIF alert = M.NoProtocol THEN text := "no application protocol"
+  ELSIF alert = 112 THEN text := "unknown name of the server" ELSIF alert = 116 THEN text := "it wants a certificate from the client" END;
+  IF text # "" THEN text := ", " + text END;
+  RETURN text
+END AlertName;
+
+(* A message by its name in RFC 8446. *)
+PROCEDURE MessageName(kind: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF kind = M.ServerHello THEN text := "ServerHello" ELSIF kind = M.Extensions THEN text := "EncryptedExtensions"
+  ELSIF kind = M.Request THEN text := "CertificateRequest" ELSIF kind = M.Certificate THEN text := "Certificate"
+  ELSIF kind = M.Verify THEN text := "CertificateVerify" ELSIF kind = M.Finished THEN text := "Finished"
+  ELSIF kind = M.Ticket THEN text := "NewSessionTicket" ELSIF kind = M.KeyUpdate THEN text := "KeyUpdate"
+  ELSE text := "message number " + Text.FromInt(kind) END;
+  RETURN text
+END MessageName;
+
+(** One sentence for people about how the session stands. Text that came from the server is made safe to print. *)
+PROCEDURE Explain*(session: Session): STRING;
+VAR s: Handle; text: STRING;
+BEGIN
+  s := Find(session.id);
+  IF s = NIL THEN text := Describe(Closed)
+  ELSIF (s.status = NotTrusted) & (s.trust # "") THEN text := s.trust
+  ELSE
+    text := Describe(s.status);
+    IF (s.status = Ok) & s.ended THEN text := Describe(Ended)
+    ELSIF (s.status = IllegalMessage) & (s.about >= 0) THEN text := "The server broke the rules of TLS with its " + (MessageName(s.about) + ".") END;
+    IF s.received > 0 THEN text := text + (" It sent alert " + (Text.FromInt(s.received) + (AlertName(s.received) + "."))) END
+  END;
+  RETURN text
+END Explain;
+
+END TLS.Session.

@@ -1,0 +1,47 @@
+MODULE Main;
+(* Is this really the server that we wanted to talk to? *)
+IMPORT Certificates := TLS.Certificates, IO, IO.Console;
+
+CONST
+  (* What the server sent, and whom we trust. Mostly they come from files: see examples/files. *)
+  Server = """
+    -----BEGIN CERTIFICATE-----
+    MIIBTjCCAQCgAwIBAgIUARUloEdY7/hOySKNysnA6y01ofAwBQYDK2VwMCkxEDAO
+    BgNVBAoMB0V4YW1wbGUxFTATBgNVBAMMDEV4YW1wbGUgUm9vdDAgFw0yNjAxMDEw
+    MDAwMDBaGA8yMTI2MDEwMTAwMDAwMFowIDEQMA4GA1UECgwHRXhhbXBsZTEMMAoG
+    A1UEAwwDV2ViMCowBQYDK2VwAyEAt5gn1DxhZWqyd9deSkjyxyd8IivHEokZPfT1
+    SZv6IeqjQTA/MA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAY
+    BgNVHREEETAPgg0qLmV4YW1wbGUub3JnMAUGAytlcANBAA5Ra31eIqBq3wjGJpkp
+    jiY5UwJWLWTcCqN3Ukwvv+uzQ4tjE4GgNqhxxuaGZp3u3fKqnfCIlZz14SIX4YSq
+    8QA=
+    -----END CERTIFICATE-----
+    """::bytes;
+  Roots = """
+    -----BEGIN CERTIFICATE-----
+    MIIBODCB66ADAgECAhQ+idtAD2fKNLI19H27auvUZhZWLDAFBgMrZXAwKTEQMA4G
+    A1UECgwHRXhhbXBsZTEVMBMGA1UEAwwMRXhhbXBsZSBSb290MCAXDTI2MDEwMTAw
+    MDAwMFoYDzIxMjYwMTAxMDAwMDAwWjApMRAwDgYDVQQKDAdFeGFtcGxlMRUwEwYD
+    VQQDDAxFeGFtcGxlIFJvb3QwKjAFBgMrZXADIQC3UuAxqHNVYiqqWa7W5Y8BGDRe
+    MKdqJnKDZNfjW2kGHKMjMCEwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMC
+    AgQwBQYDK2VwA0EAcH2AVNgWYn2xD2Z3jZGNq3XIE0bkL5Ilx/ZM22zR0jwr0Z+H
+    5xDs6o31XwToGGLbOKg9g1ofbpdWzP8zS6f5BA==
+    -----END CERTIFICATE-----
+    """::bytes;
+
+PROCEDURE main(): INTEGER;
+VAR chain, roots: Certificates.List; options: Certificates.Options; report: Certificates.Report; status, errorAt: INTEGER;
+BEGIN
+  ASSERT(Certificates.Read(BYTES(Server), chain, errorAt) = Certificates.Ok);
+  ASSERT(Certificates.Read(BYTES(Roots), roots, errorAt) = Certificates.Ok);
+
+  (* The short way: one call and one status. *)
+  status := Certificates.Verify(chain, roots, "www.example.org", Certificates.Now());
+  ASSERT(Console.PrintLine(Certificates.Describe(status)) = IO.Ok);
+
+  (* The long way tells more. This is another host, so it is refused. *)
+  Certificates.Defaults(options); options.host := "www.example.com";
+  ASSERT(Certificates.VerifyWith(chain, roots, options, report) = Certificates.WrongHost);
+  ASSERT(Console.PrintLine(Certificates.Explain(report)) = IO.Ok);
+  RETURN status
+END main;
+END Main.

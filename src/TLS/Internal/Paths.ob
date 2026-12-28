@@ -1,0 +1,335 @@
+MODULE TLS.Internal.Paths;
+
+(* Private to this package. Looks for a path from a certificate to a trusted one by RFC 5280 section 6.
+   It tries every issuer whose name fits, first those whose key is called as the certificate says, so it finds a path if there is one, but does no more than MaxWork and
+   MaxSignatures allow. Begin and Advance do it in pieces: a signature is dear, and whoever waits for the answer may have to look
+   at the clock.
+   It looks twice at most. The first time it passes over every issuer that is out of date, without checking a signature: a path through it could
+   not be right. So old certificates of an authority do not use up the signatures. Only if that finds no path are they tried as well, to tell what is
+   wrong: Expired must mean that all else is right. The second look is the whole search again, with what is left of the work. *)
+IMPORT Bytes, DER := TLS.Internal.DER, F := TLS.Internal.Fields, N := TLS.Internal.Names, K := TLS.Internal.Keys;
+
+CONST
+  MaxCertificates* = 1024;     (* in one list. LIMITS.md#certificates-in-a-list *)
+  MaxPath* = 10;               (* from the first certificate to the trusted one, with both. LIMITS.md#length-of-a-path *)
+
+  (* What one search may cost. Reading a candidate is as dear as comparing so many names. *)
+  MaxSignatures* = 20;         (* LIMITS.md#signatures-of-a-search *)
+  MaxWork = 100000; CandidateWork = 100; Piece = 20000;     (* LIMITS.md#work-of-a-search *)
+
+  (* The issuers are looked at in four rounds: among the trusted ones and in the chain those whose key has the name that the
+     certificate gives, then again in both all the others. Without a name there are only the last two. *)
+  Rounds = 4;   (* LIMITS.md#signatures-of-a-search *)
+
+  (* From a small doubt to none at all. Where several paths fail, the smallest number is reported. *)
+  Ok* = F.Ok; Syntax* = F.Syntax; Truncated* = F.Truncated; TooLarge* = F.TooLarge; NoCertificate* = 4; FileMissing* = 5; CannotRead* = 6;
+  InvalidHost* = 7;
+  Expired* = 8; NotYetValid* = 9; WrongHost* = 10; WrongPurpose* = 11; UnknownExtension* = 12; NotAuthority* = 13; PathTooLong* = 14;
+  NameNotAllowed* = 15; Unsupported* = 16; WeakKey* = 17; InvalidKey* = 18; WeakAlgorithm* = 19; WrongAlgorithm* = 20;
+  NotAuthentic* = 21; UnknownIssuer* = 22; TooMuchWork* = 23;
+
+TYPE
+  (* Certificates as DER, one behind the other. Each was read once without a mistake. starts has the place of each in four
+     bytes. own: somebody has loaded something into this list, with success or not, so that it never stands for what the
+     system trusts. fault and why: what the last attempt came to, as a status and as a sentence. *)
+  List* = RECORD count: INTEGER; data, starts: BYTES; own: BOOLEAN; fault: INTEGER; why: STRING END;
+  Names = ARRAY MaxCertificates OF Bytes.Range;       (* the subjects *)
+
+  (* A certificate and where it is: a place in the chain, or trusted. *)
+  Step* = RECORD trusted*: BOOLEAN; at*: INTEGER; fields*: F.Fields END;
+
+  (* How far the search for the issuer of one certificate of the path is. *)
+  Level = RECORD
+    round, next: INTEGER;                  (* see Rounds, and the next one to look at in it *)
+    found, hopeless: BOOLEAN               (* somebody has the right name; no issuer could help *)
+  END;
+
+  Search* = RECORD
+    chain, roots: List;
+    chainNames, rootNames: Names;
+    path*: ARRAY MaxPath OF Step; length*: INTEGER;
+    level: ARRAY MaxPath OF Level;
+    host: N.Host; now*, purpose*: INTEGER; work, signatures: INTEGER;
+    second, skipped: BOOLEAN;              (* the second look; the first one has passed over somebody who is out of date *)
+    rest, over, lost: BOOLEAN;             (* a signature was checked; the search has ended; without a path *)
+    status*: INTEGER; fault*: Step         (* the best failure so far, and what it is about *)
+  END;
+
+PROCEDURE Count*(list: List): INTEGER;
+BEGIN RETURN list.count END Count;
+
+PROCEDURE Data*(list: List): BYTES;
+BEGIN RETURN list.data END Data;
+
+(* Where the certificate at i begins. *)
+PROCEDURE Start*(list: List; i: INTEGER): INTEGER;
+BEGIN RETURN ((list.starts[4*i]*256 + list.starts[4*i + 1])*256 + list.starts[4*i + 2])*256 + list.starts[4*i + 3] END Start;
+
+(* Somebody tried to load something of his own into the list. *)
+PROCEDURE Mark*(VAR list: List; fault: INTEGER; why: STRING);
+BEGIN list.own := TRUE; list.fault := fault; list.why := why END Mark;
+
+PROCEDURE IsOwn*(list: List): BOOLEAN;
+BEGIN RETURN list.own END IsOwn;
+
+PROCEDURE Fault*(list: List): INTEGER;
+BEGIN RETURN list.fault END Fault;
+
+PROCEDURE Why*(list: List): STRING;
+BEGIN RETURN list.why END Why;
+
+(* Put a certificate at the end of the list. *)
+PROCEDURE Put(VAR list: List; data: BYTES; whole: Bytes.Range);
+VAR at, i: INTEGER; place: ARRAY 4 OF BYTE;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN
+  at := LEN(list.data); FOR i := 3 TO 0 BY -1 DO place[i] := at MOD 256; at := at DIV 256 END;
+  list.starts := list.starts + BYTES(place); list.data := list.data + DER.Copy(data, whole); INC(list.count)
+END Put;
+
+(* Read the certificate that rest begins with and put it at the end of the list. *)
+PROCEDURE Append*(VAR list: List; data: BYTES; VAR rest: Bytes.Range): INTEGER;
+VAR f: F.Fields; status: INTEGER;
+BEGIN
+  IF list.count = MaxCertificates THEN status := TooLarge ELSE status := F.Take(data, rest, f) END;
+  IF status = Ok THEN Put(list, data, f.whole) END;
+  RETURN status
+END Append;
+
+(* Where the subject of every certificate is. *)
+PROCEDURE Index(list: List; VAR names: Names);
+VAR rest, body, part: Bytes.Range; i, j, at: INTEGER;
+BEGIN
+  rest.start := 0; rest.count := LEN(list.data);
+  FOR i := 0 TO list.count - 1 DO
+    ASSERT(DER.Take(list.data, rest, DER.Sequence, body)); ASSERT(DER.Take(list.data, body, DER.Sequence, part));
+    body := part;
+    (* Before the subject are serial, algorithm, issuer and validity, and mostly a version. *)
+    IF DER.At(list.data, body, 0A0H) THEN ASSERT(DER.Take(list.data, body, 0A0H, part)) END;
+    ASSERT(DER.Take(list.data, body, DER.Integer, part));
+    FOR j := 1 TO 3 DO ASSERT(DER.Take(list.data, body, DER.Sequence, part)) END;   (* LIMITS.md#fixed-by-the-standard *)
+    at := body.start; ASSERT(DER.Take(list.data, body, DER.Sequence, part));
+    names[i].start := at; names[i].count := body.start - at
+  END
+END Index;
+
+(* The fields of the certificate at i. *)
+PROCEDURE Load*(list: List; i: INTEGER; VAR f: F.Fields);
+VAR rest: Bytes.Range;
+BEGIN
+  rest.start := Start(list, i); rest.count := LEN(list.data) - rest.start;
+  ASSERT(F.Take(list.data, rest, f) = F.Ok)
+END Load;
+
+(* The bytes that a step is in. *)
+PROCEDURE DataOf*(s: Search; step: Step): BYTES;
+VAR data: BYTES;
+BEGIN
+  IF step.trusted THEN data := s.roots.data ELSE data := s.chain.data END;
+  RETURN data
+END DataOf;
+
+PROCEDURE Fail(VAR s: Search; status: INTEGER; about: Step);
+BEGIN IF (s.status = Ok) OR (status < s.status) THEN s.status := status; s.fault := about END END Fail;
+
+(* What makes a certificate useless wherever it stands. *)
+PROCEDURE CheckAlone(data: BYTES; f: F.Fields): INTEGER;
+VAR status, answer: INTEGER;
+BEGIN
+  IF f.algorithm = F.Different THEN status := WrongAlgorithm
+  ELSIF f.unenforced THEN status := UnknownExtension
+  ELSE
+    answer := K.Check(data, f);
+    IF answer = K.Good THEN status := Ok ELSIF answer = K.Other THEN status := Unsupported
+    ELSIF answer = K.Short THEN status := WeakKey ELSE status := InvalidKey END
+  END;
+  RETURN status
+END CheckAlone;
+
+PROCEDURE Serves(f: F.Fields; purpose: INTEGER): BOOLEAN;
+BEGIN RETURN ~f.hasPurposes OR (purpose IN f.purposes) END Serves;
+
+PROCEDURE SelfIssued(data: BYTES; f: F.Fields): BOOLEAN;
+BEGIN RETURN DER.Same(data, f.issuer, data, f.subject) END SelfIssued;
+
+(* May this certificate stand above the path so far? *)
+PROCEDURE CheckIssuer(VAR s: Search; data: BYTES; f: F.Fields): INTEGER;
+VAR status, between, i: INTEGER; below: BYTES; self: BOOLEAN;
+BEGIN
+  status := CheckAlone(data, f);
+  IF status = Ok THEN
+    IF ~f.authority OR f.hasKeyUsage & ~(F.CertificateSigning IN f.keyUsage) THEN status := NotAuthority
+    ELSIF ~Serves(f, s.purpose) THEN status := WrongPurpose
+    ELSE
+      between := 0; i := 0;
+      WHILE (status = Ok) & (i < s.length) DO
+        below := DataOf(s, s.path[i]); self := (i > 0) & SelfIssued(below, s.path[i].fields);
+        IF (i > 0) & ~self THEN INC(between) END;
+        IF ~self & ~N.Allowed(below, s.path[i].fields, data, f, s.work) THEN status := NameNotAllowed END;
+        INC(i)
+      END;
+      IF (f.maxPath >= 0) & (between > f.maxPath) THEN status := PathTooLong END
+    END
+  END;
+  RETURN status
+END CheckIssuer;
+
+PROCEDURE InTime(s: Search; f: F.Fields): BOOLEAN;
+BEGIN RETURN (s.now >= f.notBefore) & (s.now <= f.notAfter) END InTime;
+
+(* The path is complete. Is it the right time for all of it? *)
+PROCEDURE CheckTimes(VAR s: Search): BOOLEAN;
+VAR i: INTEGER; right: BOOLEAN;
+BEGIN
+  right := TRUE;
+  FOR i := 0 TO s.length - 1 DO
+    IF s.now > s.path[i].fields.notAfter THEN right := FALSE; Fail(s, Expired, s.path[i])
+    ELSIF s.now < s.path[i].fields.notBefore THEN right := FALSE; Fail(s, NotYetValid, s.path[i]) END
+  END;
+  IF right THEN s.status := Ok END;
+  RETURN right
+END CheckTimes;
+
+(* Is a certificate with this name and key in the path already? Then going on would lead in a circle. *)
+PROCEDURE Used(s: Search; data: BYTES; f: F.Fields): BOOLEAN;
+VAR i: INTEGER; used: BOOLEAN; other: BYTES;
+BEGIN
+  used := FALSE;
+  FOR i := 0 TO s.length - 1 DO
+    other := DataOf(s, s.path[i]);
+    used := used OR DER.Same(data, f.subject, other, s.path[i].fields.subject) & DER.Same(data, f.key, other, s.path[i].fields.key)
+  END;
+  RETURN used
+END Used;
+
+(* The search itself keeps its place in s.level instead of on the stack, so that it can rest after each signature. *)
+
+(* A certificate was put at the end of the path: look for its issuer. *)
+PROCEDURE Enter(VAR s: Search);
+VAR child: Step; fresh: Level;
+BEGIN
+  child := s.path[s.length - 1];
+  IF child.fields.algorithm = F.Weak THEN Fail(s, WeakAlgorithm, child); fresh.hopeless := TRUE
+  ELSIF child.fields.algorithm = F.Unknown THEN Fail(s, Unsupported, child); fresh.hopeless := TRUE END;
+  IF child.fields.issuerId.count = 0 THEN fresh.round := 2 END;
+  s.level[s.length - 1] := fresh
+END Enter;
+
+(* The certificate at i may have issued the last one of the path. *)
+PROCEDURE Try(VAR s: Search; list: List; i: INTEGER; trusted: BOOLEAN);
+VAR child, next: Step; status: INTEGER; named, old: BOOLEAN;
+BEGIN
+  child := s.path[s.length - 1]; Load(list, i, next.fields); next.trusted := trusted; next.at := i;
+  DEC(s.work, CandidateWork + next.fields.whole.count DIV 16);
+  named := (child.fields.issuerId.count > 0) & DER.Same(DataOf(s, child), child.fields.issuerId, list.data, next.fields.keyId);
+  old := ~s.second & ~InTime(s, next.fields); s.skipped := s.skipped OR old;
+  IF ~old & (named = (s.level[s.length - 1].round < 2)) & ~Used(s, list.data, next.fields) THEN   (* LIMITS.md#signatures-of-a-search *)
+    s.level[s.length - 1].found := TRUE;
+    IF s.length = MaxPath THEN status := PathTooLong ELSE status := CheckIssuer(s, list.data, next.fields) END;
+    IF status # Ok THEN Fail(s, status, next)
+    ELSIF s.signatures = MaxSignatures THEN s.work := 0
+    ELSIF s.work > 0 THEN
+      INC(s.signatures); s.rest := TRUE;
+      IF ~K.Signed(DataOf(s, child), child.fields, list.data, next.fields) THEN Fail(s, NotAuthentic, child)
+      ELSE
+        s.path[s.length] := next; INC(s.length);
+        IF ~trusted THEN Enter(s) ELSIF CheckTimes(s) THEN s.over := TRUE ELSE DEC(s.length) END
+      END
+    END
+  END
+END Try;
+
+(* Every issuer of the last certificate was tried. If it was the first one, look again if that can tell more, else there is no path. *)
+PROCEDURE Back(VAR s: Search);
+BEGIN
+  IF s.length > 1 THEN DEC(s.length)
+  ELSIF s.skipped & ~s.second & (s.work > 0) THEN s.second := TRUE; s.status := Ok; Enter(s)
+  ELSE s.over := TRUE; s.lost := TRUE END
+END Back;
+
+(* Look at one certificate. *)
+PROCEDURE Look(VAR s: Search);
+VAR child: Step; i, last: INTEGER; subject: Bytes.Range; list: List; trusted: BOOLEAN;
+BEGIN
+  last := s.length - 1; child := s.path[last]; trusted := ~ODD(s.level[last].round);
+  IF trusted THEN list := s.roots ELSE list := s.chain END;
+  IF s.level[last].hopeless THEN Back(s)
+  ELSIF (s.work > 0) & (s.level[last].next < list.count) THEN
+    i := s.level[last].next; INC(s.level[last].next);
+    IF trusted THEN subject := s.rootNames[i] ELSE subject := s.chainNames[i] END;
+    DEC(s.work, 1 + subject.count DIV 256);
+    IF DER.Same(DataOf(s, child), child.fields.issuer, list.data, subject) THEN Try(s, list, i, trusted) END
+  ELSIF s.level[last].round < Rounds - 1 THEN INC(s.level[last].round); s.level[last].next := ORD(trusted)     (* The first of the chain issues nothing. *)
+  ELSE
+    IF ~s.level[last].found THEN Fail(s, UnknownIssuer, child) END;
+    Back(s)
+  END
+END Look;
+
+(* Is the first certificate itself one of the trusted ones? *)
+PROCEDURE IsTrusted(s: Search): BOOLEAN;
+VAR i: INTEGER; part: Bytes.Range; same: BOOLEAN;
+BEGIN
+  i := 0; same := FALSE; part.count := s.path[0].fields.whole.count;
+  WHILE ~same & (i < s.roots.count) DO
+    part.start := Start(s.roots, i);
+    same := (part.count <= LEN(s.roots.data) - part.start) & DER.Same(s.chain.data, s.path[0].fields.whole, s.roots.data, part);
+    INC(i)
+  END;
+  RETURN same
+END IsTrusted;
+
+PROCEDURE FitsHost(data: BYTES; f: F.Fields; host: N.Host): BOOLEAN;
+VAR rest, part: Bytes.Range; tag: INTEGER; fits: BOOLEAN;
+BEGIN
+  rest := f.names; fits := FALSE;
+  WHILE ~fits & (rest.count > 0) DO
+    ASSERT(F.TakeGeneral(data, rest, FALSE, tag, part)); fits := N.Fits(data, tag, part, host)
+  END;
+  RETURN fits
+END FitsHost;
+
+(* Get ready to check the first certificate of a chain that is not empty, for a purpose, and for a host if it is Server. *)
+PROCEDURE Begin*(VAR s: Search; chain, roots: List; host: N.Host; now, purpose: INTEGER);
+VAR f: F.Fields;
+BEGIN
+  s.chain := chain; s.roots := roots; Index(chain, s.chainNames); Index(roots, s.rootNames); s.host := host;
+  s.now := now; s.purpose := purpose; s.work := MaxWork; s.signatures := 0; s.over := FALSE; s.lost := FALSE; s.status := Ok;
+  Load(chain, 0, f); s.second := ~InTime(s, f); s.skipped := FALSE;     (* If the first certificate is out of date, no path is right. *)
+  s.path[0].fields := f; s.path[0].trusted := FALSE; s.path[0].at := 0; s.length := 1;
+  s.status := CheckAlone(chain.data, f); s.fault := s.path[0];
+  IF s.status # Ok THEN s.over := TRUE; s.lost := TRUE
+  ELSIF IsTrusted(s) THEN s.over := TRUE; s.lost := ~CheckTimes(s)
+  ELSE Enter(s) END
+END Begin;
+
+(* The path was found, or there is none. What about the certificate itself? *)
+PROCEDURE Conclude(VAR s: Search);
+VAR f: F.Fields;
+BEGIN
+  f := s.path[0].fields;
+  IF ~s.lost THEN s.fault := s.path[0] ELSIF s.work <= 0 THEN s.status := TooMuchWork; s.fault := s.path[0] END;
+  IF ~s.lost OR (s.status = Expired) OR (s.status = NotYetValid) THEN
+    IF ~Serves(f, s.purpose) OR f.hasKeyUsage & ~(F.DigitalSignature IN f.keyUsage) THEN s.status := WrongPurpose; s.fault := s.path[0]
+    ELSIF (s.purpose = F.Server) & ~FitsHost(s.chain.data, f, s.host) THEN s.status := WrongHost; s.fault := s.path[0] END
+  END
+END Conclude;
+
+(* Go on with the search until a signature was checked, or a good piece of other work was done, or to the end. TRUE at the end. Then s.status is the answer, and for Ok
+   s.path is the path. A wrong time is reported only if all else is right, and a wrong host only if the path is right but for
+   the time. *)
+PROCEDURE Advance*(VAR s: Search): BOOLEAN;
+VAR before: INTEGER;
+BEGIN
+  s.rest := FALSE; before := s.work; WHILE ~s.over & ~s.rest & (before - s.work < Piece) DO Look(s) END;
+  IF s.over THEN Conclude(s) END;
+  RETURN s.over
+END Advance;
+
+(* The path that was found. *)
+PROCEDURE PathOf*(s: Search; VAR path: List);
+VAR all: List; i: INTEGER;
+BEGIN
+  FOR i := 0 TO s.length - 1 DO Put(all, DataOf(s, s.path[i]), s.path[i].fields.whole) END;
+  path := all
+END PathOf;
+END TLS.Internal.Paths.

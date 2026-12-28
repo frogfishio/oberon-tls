@@ -1,0 +1,88 @@
+MODULE TLS.Internal.Times;
+
+(* Private to this package. The two times of X.509 as seconds since 1970-01-01T00:00:00Z, and back to text. *)
+IMPORT Bytes, DER := TLS.Internal.DER, Time;
+
+CONST
+  UTCTime = 23; GeneralizedTime = 24;
+  Day = 86400;
+  (* Years 0000 to 9999. *)
+  First = -62167219200; Last = 253402300799;   (* LIMITS.md#fixed-by-the-standard *)
+
+(* Days from 1970-01-01, by eras of 400 years that begin in March. *)
+PROCEDURE Days(year, month, day: INTEGER): INTEGER;
+VAR era, inYear: INTEGER;
+BEGIN
+  IF month <= 2 THEN DEC(year); INC(month, 12) END;   (* LIMITS.md#fixed-by-the-standard *)
+  era := year DIV 400; year := year MOD 400;
+  inYear := (153*(month - 3) + 2) DIV 5 + day - 1;
+  RETURN 146097*era + 365*year + year DIV 4 - year DIV 100 + inYear - 719468
+END Days;
+
+PROCEDURE DaysIn(year, month: INTEGER): INTEGER;
+VAR days: INTEGER;
+BEGIN
+  IF month = 2 THEN
+    IF (year MOD 4 = 0) & ((year MOD 100 # 0) OR (year MOD 400 = 0)) THEN days := 29 ELSE days := 28 END
+  ELSIF (month = 4) OR (month = 6) OR (month = 9) OR (month = 11) THEN days := 30
+  ELSE days := 31 END;
+  RETURN days
+END DaysIn;
+
+PROCEDURE Pair(data: BYTES; VAR at: INTEGER; VAR ok: BOOLEAN): INTEGER;
+VAR high, low: INTEGER;
+BEGIN
+  high := data[at] - 48; low := data[at + 1] - 48; INC(at, 2);
+  ok := ok & (high >= 0) & (high <= 9) & (low >= 0) & (low <= 9);
+  RETURN 10*high + low
+END Pair;
+
+(* YYMMDDHHMMSSZ or YYYYMMDDHHMMSSZ, the only forms that RFC 5280 allows. *)
+PROCEDURE Take*(data: BYTES; VAR rest: Bytes.Range; VAR seconds: INTEGER): BOOLEAN;
+VAR part: Bytes.Range; tag, at, year, month, day, hour, minute, second: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := DER.Next(data, rest, tag, part);
+  IF ok THEN ok := (tag = UTCTime) & (part.count = 13) OR (tag = GeneralizedTime) & (part.count = 15) END;
+  IF ok THEN
+    at := part.start; year := Pair(data, at, ok);
+    IF tag = GeneralizedTime THEN year := 100*year + Pair(data, at, ok)
+    ELSIF year < 50 THEN INC(year, 2000) ELSE INC(year, 1900) END;
+    month := Pair(data, at, ok); day := Pair(data, at, ok);
+    hour := Pair(data, at, ok); minute := Pair(data, at, ok); second := Pair(data, at, ok);
+    ok := ok & (data[at] = ORD("Z")) & (month >= 1) & (month <= 12) & (day >= 1);   (* LIMITS.md#fixed-by-the-standard *)
+    ok := ok & (day <= DaysIn(year, month)) & (hour < 24) & (minute < 60) & (second < 60)   (* LIMITS.md#fixed-by-the-standard *)
+  END;
+  IF ok THEN seconds := Day*Days(year, month, day) + 3600*hour + 60*minute + second END;
+  RETURN ok
+END Take;
+
+(* 2026-12-26T21:30:00Z. A time before the year 0 or after 9999 is given as the first or last one. *)
+PROCEDURE Format*(seconds: INTEGER): STRING;
+VAR text: ARRAY 21 OF CHAR; days, era, inEra, year, inYear, month, day, rest: INTEGER;   (* LIMITS.md#fixed-by-the-standard *)
+
+  PROCEDURE Put(VAR text: ARRAY OF CHAR; at, digits, value: INTEGER);
+  BEGIN
+    WHILE digits > 0 DO DEC(digits); text[at + digits] := CHR(48 + value MOD 10); value := value DIV 10 END
+  END Put;
+BEGIN
+  IF seconds < First THEN seconds := First ELSIF seconds > Last THEN seconds := Last END;
+  days := seconds DIV Day + 719468; rest := seconds MOD Day;
+  era := days DIV 146097; inEra := days MOD 146097;
+  year := (inEra - inEra DIV 1460 + inEra DIV 36524 - inEra DIV 146096) DIV 365;
+  inYear := inEra - (365*year + year DIV 4 - year DIV 100);
+  month := (5*inYear + 2) DIV 153; day := inYear - (153*month + 2) DIV 5 + 1;
+  year := year + 400*era;
+  IF month < 10 THEN INC(month, 3) ELSE DEC(month, 9); INC(year) END;
+  text := "0000-00-00T00:00:00Z";
+  Put(text, 0, 4, year); Put(text, 5, 2, month); Put(text, 8, 2, day);
+  Put(text, 11, 2, rest DIV 3600); Put(text, 14, 2, rest DIV 60 MOD 60); Put(text, 17, 2, rest MOD 60);
+  RETURN STR(text)
+END Format;
+
+PROCEDURE Now*(): INTEGER;
+VAR clock: Time.Clock; stamp: Time.Timestamp;
+BEGIN
+  Time.System(clock); Time.Wall(clock, stamp);
+  RETURN Time.UnixNanos(stamp) DIV 1000000000
+END Now;
+END TLS.Internal.Times.

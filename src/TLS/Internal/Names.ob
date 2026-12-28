@@ -1,0 +1,521 @@
+MODULE TLS.Internal.Names;
+
+(* Private to this package. Names of certificates as text, and which name fits which:
+   hosts by RFC 9525, name constraints by RFC 5280 section 4.2.1.10. *)
+IMPORT Bytes, Managed := Bytes.Managed, IP := Net.IP, Text, UTF8 := Text.UTF8, DER := TLS.Internal.DER, F := TLS.Internal.Fields;
+
+CONST
+  MaxHost = 253; MaxLabel = 63;   (* LIMITS.md#fixed-by-the-standard *)
+  End = -1; Bad = -2;                  (* instead of a character *)
+
+TYPE
+  (* A host in small letters without a dot at the end, or the 4 or 16 bytes of an address. *)
+  Host* = RECORD address*: BOOLEAN; name*: BYTES END;
+
+  (* Text on its way out. *)
+  Writer* = RECORD used: INTEGER; block: ARRAY 256 OF BYTE; done: BYTES END;   (* LIMITS.md#pieces-of-work *)
+
+  (* The characters of one value of a directory name. *)
+  Characters = RECORD tag: INTEGER; rest: Bytes.Range END;
+
+PROCEDURE Flush(VAR w: Writer);
+VAR piece: BYTES;
+BEGIN
+  IF w.used > 0 THEN
+    ASSERT(Managed.Freeze(w.block, w.used, piece) = Managed.Ok);
+    w.done := w.done + piece; w.used := 0
+  END
+END Flush;
+
+PROCEDURE Put(VAR w: Writer; byte: INTEGER);
+BEGIN
+  IF w.used = LEN(w.block) THEN Flush(w) END;
+  w.block[w.used] := byte; INC(w.used)
+END Put;
+
+PROCEDURE PutText*(VAR w: Writer; text: STRING);
+VAR data: BYTES; i: INTEGER;
+BEGIN
+  data := Text.Encode(text);
+  FOR i := 0 TO LEN(data) - 1 DO Put(w, data[i]) END
+END PutText;
+
+PROCEDURE Finish*(VAR w: Writer): STRING;
+VAR text: STRING; at: INTEGER;
+BEGIN
+  Flush(w); ASSERT(Text.Decode(w.done, text, at) = UTF8.Ok);
+  RETURN text
+END Finish;
+
+PROCEDURE PutHex(VAR w: Writer; byte: INTEGER);
+
+  PROCEDURE Digit(value: INTEGER): INTEGER;
+  BEGIN
+    IF value >= 10 THEN INC(value, 7) END;   (* LIMITS.md#fixed-by-the-standard *)
+    RETURN 48 + value
+  END Digit;
+BEGIN Put(w, Digit(byte DIV 16)); Put(w, Digit(byte MOD 16)) END PutHex;
+
+PROCEDURE Hex*(data: BYTES; part: Bytes.Range): STRING;
+VAR w: Writer; i: INTEGER;
+BEGIN
+  FOR i := 0 TO part.count - 1 DO PutHex(w, data[part.start + i]) END;
+  RETURN Finish(w)
+END Hex;
+
+(* An INTEGER in capital hexadecimal digits, as OpenSSL writes a serial number: 00, 0A, -11D4. *)
+PROCEDURE Serial*(data: BYTES; given: Bytes.Range): STRING;
+VAR w: Writer; bytes: ARRAY 32 OF BYTE; part: Bytes.Range; i, carry: INTEGER;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN
+  part := given; ASSERT(Managed.CopyFrom(data, part, bytes, 0));
+  IF bytes[0] >= 128 THEN
+    Put(w, ORD("-")); carry := 1;
+    FOR i := part.count - 1 TO 0 BY -1 DO carry := carry + 255 - bytes[i]; bytes[i] := carry MOD 256; carry := carry DIV 256 END
+  END;
+  i := 0; IF (bytes[0] = 0) & (part.count > 1) THEN i := 1 END;
+  WHILE i < part.count DO PutHex(w, bytes[i]); INC(i) END;
+  RETURN Finish(w)
+END Serial;
+
+(* The next character of a value, End behind the last one, or Bad when it is not text of its type. *)
+PROCEDURE NextOf(data: BYTES; VAR c: Characters): INTEGER;
+VAR scalar, width, i: INTEGER; few: ARRAY 4 OF BYTE; part: Bytes.Range;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN
+  IF c.rest.count = 0 THEN scalar := End
+  ELSIF c.tag = 12 THEN
+    part.start := 0; part.count := c.rest.count;
+    IF part.count > 4 THEN part.count := 4 END;   (* LIMITS.md#fixed-by-the-standard *)
+    FOR i := 0 TO part.count - 1 DO few[i] := data[c.rest.start + i] END;
+    width := part.count;
+    IF UTF8.Next(few, part, scalar) # UTF8.Ok THEN scalar := Bad
+    ELSE DEC(width, part.count); INC(c.rest.start, width); DEC(c.rest.count, width) END
+  ELSE
+    (* Teletex is read as Latin-1, as others do. *)
+    IF c.tag = 30 THEN width := 2 ELSIF c.tag = 28 THEN width := 4   (* LIMITS.md#fixed-by-the-standard *)
+    ELSIF (c.tag >= 18) & (c.tag <= 20) OR (c.tag = 22) OR (c.tag = 26) THEN width := 1 ELSE width := 0 END;
+    IF (width = 0) OR (c.rest.count < width) THEN scalar := Bad
+    ELSE
+      scalar := 0;
+      FOR i := 0 TO width - 1 DO scalar := 256*scalar + data[c.rest.start + i] END;
+      INC(c.rest.start, width); DEC(c.rest.count, width);
+      IF (scalar >= 0D800H) & (scalar <= 0DFFFH) OR (scalar > 10FFFFH) OR (width = 1) & (c.tag # 20) & (scalar > 127) THEN scalar := Bad END   (* LIMITS.md#fixed-by-the-standard *)
+    END
+  END;
+  RETURN scalar
+END NextOf;
+
+PROCEDURE IsText(data: BYTES; given: Characters): BOOLEAN;
+VAR c: Characters; scalar: INTEGER;
+BEGIN
+  c := given;
+  REPEAT scalar := NextOf(data, c) UNTIL scalar < 0;
+  RETURN scalar = End
+END IsText;
+
+(* Characters that change how a line looks: controls, and those that turn the direction of writing or
+   are not seen at all. *)
+PROCEDURE Hidden(scalar: INTEGER): BOOLEAN;
+BEGIN
+  RETURN (scalar < 32) OR (scalar >= 127) & (scalar < 160) OR (scalar = 0ADH) OR (scalar = 61CH) OR (scalar = 180EH)   (* LIMITS.md#fixed-by-the-standard *)
+    OR (scalar >= 200BH) & (scalar <= 200FH) OR (scalar >= 2028H) & (scalar <= 202EH) OR (scalar >= 2060H) & (scalar <= 206FH)
+    OR (scalar = 0FEFFH) OR (scalar >= 0FFF9H) & (scalar <= 0FFFBH) OR (scalar >= 0E0000H) & (scalar <= 0E007FH)
+END Hidden;
+
+(* A value as RFC 4514 writes it. A backslash stands before a special character, and hexadecimal
+   digits for the bytes of a hidden one. *)
+PROCEDURE PutValue(VAR w: Writer; data: BYTES; given: Characters);
+VAR c: Characters; scalar, i, used: INTEGER; first: BOOLEAN; few: ARRAY 4 OF BYTE;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN
+  c := given; first := TRUE; scalar := NextOf(data, c);
+  WHILE scalar >= 0 DO
+    used := 0; ASSERT(UTF8.Encode(few, used, scalar) = UTF8.Ok);
+    IF Hidden(scalar) THEN
+      FOR i := 0 TO used - 1 DO Put(w, ORD("\\")); PutHex(w, few[i]) END
+    ELSE
+      IF (scalar = ORD(",")) OR (scalar = ORD("+")) OR (scalar = 34) OR (scalar = ORD("\\")) OR (scalar = ORD("<")) OR (scalar = ORD(">"))
+          OR (scalar = ORD(";")) OR first & (scalar = ORD("#")) OR (scalar = 32) & (first OR (c.rest.count = 0)) THEN
+        Put(w, ORD("\\"))
+      END;
+      FOR i := 0 TO used - 1 DO Put(w, few[i]) END
+    END;
+    first := FALSE; scalar := NextOf(data, c)
+  END
+END PutValue;
+
+PROCEDURE PutDotted(VAR w: Writer; data: BYTES; name: Bytes.Range);
+VAR i, value: INTEGER; first, large: BOOLEAN;
+BEGIN
+  value := 0; first := TRUE; large := FALSE;
+  FOR i := 0 TO name.count - 1 DO
+    large := large OR (value > 0FFFFFFFFFFFFH);   (* LIMITS.md#what-an-integer-holds *)
+    IF ~large THEN value := 128*value + data[name.start + i] MOD 128 END;
+    IF data[name.start + i] < 128 THEN
+      IF first THEN
+        IF value < 80 THEN PutText(w, Text.FromInt(value DIV 40)); value := value MOD 40 ELSE PutText(w, "2"); DEC(value, 80) END;
+        first := FALSE
+      END;
+      Put(w, ORD("."));
+      IF large THEN PutText(w, "?") ELSE PutText(w, Text.FromInt(value)) END;
+      value := 0; large := FALSE
+    END
+  END
+END PutDotted;
+
+(* The short names that OpenSSL uses as well. *)
+PROCEDURE ShortName(data: BYTES; name: Bytes.Range): STRING;
+VAR text: STRING; last: INTEGER;
+BEGIN
+  IF (name.count = 3) & (data[name.start] = 55H) & (data[name.start + 1] = 4) THEN
+    last := data[name.start + 2];
+    IF last = 3 THEN text := "CN" ELSIF last = 4 THEN text := "SN" ELSIF last = 5 THEN text := "serialNumber" ELSIF last = 6 THEN text := "C"
+    ELSIF last = 7 THEN text := "L" ELSIF last = 8 THEN text := "ST" ELSIF last = 9 THEN text := "street" ELSIF last = 10 THEN text := "O"
+    ELSIF last = 11 THEN text := "OU" ELSIF last = 12 THEN text := "title" ELSIF last = 17 THEN text := "postalCode"
+    ELSIF last = 42 THEN text := "GN" ELSIF last = 97 THEN text := "organizationIdentifier" END
+  ELSIF DER.Is(data, name, "2A864886F70D010901") THEN text := "emailAddress"
+  ELSIF DER.Is(data, name, "0992268993F22C640119") THEN text := "DC"
+  ELSIF DER.Is(data, name, "0992268993F22C640101") THEN text := "UID" END;
+  RETURN text
+END ShortName;
+
+PROCEDURE PutPair(VAR w: Writer; data: BYTES; given: Bytes.Range);
+VAR pair, name: Bytes.Range; c: Characters; short: STRING; i: INTEGER; whole: Bytes.Range;
+BEGIN
+  pair := given; ASSERT(DER.TakeName(data, pair, name));
+  whole := pair; ASSERT(DER.Next(data, pair, c.tag, c.rest));
+  short := ShortName(data, name);
+  IF short = "" THEN PutDotted(w, data, name) ELSE PutText(w, short) END;
+  Put(w, ORD("="));
+  IF (short # "") & IsText(data, c) THEN PutValue(w, data, c)
+  ELSE
+    Put(w, ORD("#"));
+    FOR i := 0 TO whole.count - 1 DO PutHex(w, data[whole.start + i]) END
+  END
+END PutPair;
+
+(* A name by RFC 4514: the last part comes first, as in CN=www.example.org,O=Example,C=SE. *)
+PROCEDURE Directory*(data: BYTES; given: Bytes.Range): STRING;
+VAR w: Writer; name, sets, pairs, pair, rest: Bytes.Range; wanted, count, i: INTEGER; parts: ARRAY 32 OF Bytes.Range; more: BOOLEAN;   (* LIMITS.md#pieces-of-work *)
+BEGIN
+  name := given; ASSERT(DER.Take(data, name, DER.Sequence, sets));
+  count := 0; rest := sets;
+  WHILE rest.count > 0 DO ASSERT(DER.Take(data, rest, DER.Set, pairs)); INC(count) END;
+  (* Backwards, by blocks of 32 parts. *)
+  more := FALSE;
+  WHILE count > 0 DO
+    wanted := (count - 1) DIV LEN(parts)*LEN(parts); rest := sets;
+    FOR i := 0 TO count - 1 DO
+      ASSERT(DER.Take(data, rest, DER.Set, pairs));
+      IF i >= wanted THEN parts[i - wanted] := pairs END
+    END;
+    FOR i := count - 1 - wanted TO 0 BY -1 DO
+      IF more THEN Put(w, ORD(",")) END;
+      more := FALSE; pairs := parts[i];
+      WHILE pairs.count > 0 DO
+        IF more THEN Put(w, ORD("+")) END;
+        ASSERT(DER.Take(data, pairs, DER.Sequence, pair)); PutPair(w, data, pair); more := TRUE
+      END
+    END;
+    count := wanted
+  END;
+  RETURN Finish(w)
+END Directory;
+
+(* Bytes that are known to be visible ASCII. *)
+PROCEDURE Plain(data: BYTES; part: Bytes.Range): STRING;
+VAR w: Writer; i: INTEGER;
+BEGIN
+  FOR i := 0 TO part.count - 1 DO Put(w, data[part.start + i]) END;
+  RETURN Finish(w)
+END Plain;
+
+PROCEDURE AddressOf(data: BYTES; start, count: INTEGER; VAR address: IP.Address);
+VAR octets: IP.Octets; i, family: INTEGER;
+BEGIN
+  FOR i := 0 TO count - 1 DO octets[i] := data[start + i] END;
+  IF count = 4 THEN family := IP.IPv4 ELSE family := IP.IPv6 END;
+  ASSERT(IP.FromOctets(family, octets, address))
+END AddressOf;
+
+(* One GeneralName as text. An address with a mask is written as 192.0.2.0/24. *)
+PROCEDURE General*(data: BYTES; tag: INTEGER; part: Bytes.Range): STRING;
+VAR text: STRING; address: IP.Address; prefix: IP.Prefix; half, i, byte, length: INTEGER;
+BEGIN
+  IF (tag = F.DNS) OR (tag = F.Email) OR (tag = F.URI) THEN text := Plain(data, part)
+  ELSIF tag = F.Directory THEN text := Directory(data, part)
+  ELSIF tag = F.IP THEN
+    IF (part.count = 4) OR (part.count = 16) THEN
+      AddressOf(data, part.start, part.count, address); text := IP.Format(address)
+    ELSE
+      half := part.count DIV 2; length := 0;
+      FOR i := half TO part.count - 1 DO
+        byte := data[part.start + i];
+        WHILE byte > 0 DO INC(length); byte := byte*2 MOD 256 END
+      END;
+      AddressOf(data, part.start, half, address);
+      ASSERT(IP.PrefixOf(address, length, prefix)); text := IP.FormatPrefix(prefix)
+    END
+  ELSE text := "#" + Hex(data, part) END;
+  RETURN text
+END General;
+
+PROCEDURE Small(byte: INTEGER): INTEGER;
+BEGIN
+  IF (byte >= ORD("A")) & (byte <= ORD("Z")) THEN INC(byte, 32) END;
+  RETURN byte
+END Small;
+
+(* FALSE unless text is an address or a name of labels of letters, digits, hyphens and underscores.
+   A name whose last label is a number is refused, because other programs take it for an address. *)
+PROCEDURE ReadHost*(text: STRING; VAR host: Host): BOOLEAN;
+VAR data: BYTES; address: IP.Address; octets: IP.Octets; w: Writer; i, count, label, c: INTEGER; ok, digits: BOOLEAN;
+BEGIN
+  IF IP.Parse(text, address) THEN
+    IP.ToOctets(address, octets);
+    IF IP.Family(address) = IP.IPv4 THEN count := 4 ELSE count := 16 END;   (* LIMITS.md#fixed-by-the-standard *)
+    ASSERT(Managed.Freeze(octets, count, data) = Managed.Ok);
+    host.address := TRUE; host.name := data; ok := TRUE
+  ELSE
+    ok := LEN(text) <= MaxHost + 1; count := LEN(text);
+    IF ok THEN
+      IF count > 0 THEN IF text[count - 1] = "." THEN DEC(count) END END;
+      ok := (count > 0) & (count <= MaxHost); label := 0; digits := TRUE; i := 0;
+      WHILE ok & (i < count) DO
+        c := Small(ORD(text[i])); INC(i);
+        IF c = ORD(".") THEN ok := (label > 0) & (text[i - 2] # "-"); label := 0; digits := TRUE
+        ELSE
+          INC(label);
+          ok := (label <= MaxLabel) & ((c >= ORD("a")) & (c <= ORD("z")) OR (c >= 48) & (c <= 57) OR (c = ORD("_")) OR (c = ORD("-")) & (label > 1));
+          digits := digits & (c >= 48) & (c <= 57)
+        END;
+        IF ok THEN Put(w, c) END
+      END;
+      ok := ok & (label > 0) & ~digits & (text[count - 1] # "-")
+    END;
+    IF ok THEN Flush(w); host.address := FALSE; host.name := w.done END
+  END;
+  RETURN ok
+END ReadHost;
+
+(* Is the end of a, from its byte at, the same as the end of b from its byte from, in any case? *)
+PROCEDURE SameFrom(a: BYTES; one: Bytes.Range; at: INTEGER; b: BYTES; two: Bytes.Range; from: INTEGER): BOOLEAN;
+VAR i, count: INTEGER;
+BEGIN
+  count := one.count - at; i := 0;
+  IF count = two.count - from THEN
+    WHILE (i < count) & (Small(a[one.start + at + i]) = Small(b[two.start + from + i])) DO INC(i) END
+  END;
+  RETURN (i = count) & (count = two.count - from)
+END SameFrom;
+
+PROCEDURE DotIn(data: BYTES; part: Bytes.Range; at: INTEGER): INTEGER;
+BEGIN
+  WHILE (at < part.count) & (data[part.start + at] # ORD(".")) DO INC(at) END;
+  RETURN at
+END DotIn;
+
+(* Does part begin with an asterisk that stands for a whole label, above at least two others? *)
+PROCEDURE IsWildcard(data: BYTES; part: Bytes.Range): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := part.count > 2;   (* LIMITS.md#fixed-by-the-standard *)
+  IF ok THEN ok := (data[part.start] = ORD("*")) & (data[part.start + 1] = ORD(".")) & (DotIn(data, part, 2) < part.count - 1) END;   (* LIMITS.md#fixed-by-the-standard *)
+  RETURN ok
+END IsWildcard;
+
+(* Is this alternative name one for the host? *)
+PROCEDURE Fits*(data: BYTES; tag: INTEGER; part: Bytes.Range; host: Host): BOOLEAN;
+VAR all: Bytes.Range; fits: BOOLEAN;
+BEGIN
+  all.start := 0; all.count := LEN(host.name); fits := FALSE;
+  IF host.address THEN fits := (tag = F.IP) & DER.Same(data, part, host.name, all)
+  ELSIF tag = F.DNS THEN
+    IF IsWildcard(data, part) THEN fits := SameFrom(data, part, 1, host.name, all, DotIn(host.name, all, 0))
+    ELSE fits := SameFrom(data, part, 0, host.name, all, 0) END
+  END;
+  RETURN fits
+END Fits;
+
+(* Is a name the base or below it? The empty base holds all. A base that begins with a dot holds
+   only what is below. *)
+PROCEDURE Below(data: BYTES; name: Bytes.Range; at: INTEGER; other: BYTES; base: Bytes.Range): BOOLEAN;
+VAR from: INTEGER; below: BOOLEAN;
+BEGIN
+  below := base.count = 0;
+  IF ~below THEN
+    from := name.count - base.count;
+    below := (from >= at) & SameFrom(data, name, from, other, base, 0);
+    IF below THEN
+      IF other[base.start] = ORD(".") THEN below := from > at
+      ELSIF from > at THEN below := data[name.start + from - 1] = ORD(".") END
+    END
+  END;
+  RETURN below
+END Below;
+
+(* The next character in small ASCII letters, with one space for several and none at the end. *)
+PROCEDURE NextSmall(data: BYTES; VAR c: Characters): INTEGER;
+VAR scalar, ahead: INTEGER; before: Characters;
+BEGIN
+  scalar := NextOf(data, c);
+  IF scalar = 32 THEN
+    REPEAT before := c; ahead := NextOf(data, c) UNTIL ahead # 32;
+    IF ahead = End THEN scalar := End ELSE c := before END
+  END;
+  RETURN Small(scalar)
+END NextSmall;
+
+PROCEDURE SkipSpaces(data: BYTES; VAR c: Characters);
+VAR before: Characters;
+BEGIN REPEAT before := c UNTIL NextOf(data, c) # 32; c := before END SkipSpaces;
+
+(* Does the pair of a name equal the pair of a constraint? unsure is the answer where only a full
+   Unicode comparison could tell. *)
+PROCEDURE SamePair(data: BYTES; one: Bytes.Range; other: BYTES; two: Bytes.Range; unsure: BOOLEAN): BOOLEAN;
+VAR a, b, left, right: Bytes.Range; x, y: Characters; c, d: INTEGER; same, equal, strange: BOOLEAN;
+BEGIN
+  a := one; b := two;
+  ASSERT(DER.TakeName(data, a, left)); ASSERT(DER.TakeName(other, b, right));
+  same := DER.Same(data, left, other, right);
+  IF same & ~DER.Same(data, a, other, b) THEN
+    ASSERT(DER.Next(data, a, x.tag, x.rest)); ASSERT(DER.Next(other, b, y.tag, y.rest));
+    equal := TRUE; strange := FALSE; SkipSpaces(data, x); SkipSpaces(other, y);
+    REPEAT
+      c := NextSmall(data, x); d := NextSmall(other, y); equal := equal & (c = d);
+      strange := strange OR (c = Bad) OR (d = Bad) OR (c > 127) OR (d > 127)   (* LIMITS.md#fixed-by-the-standard *)
+    UNTIL (c < 0) & (d < 0);
+    IF strange THEN same := unsure ELSE same := equal END
+  END;
+  RETURN same
+END SamePair;
+
+(* Does a directory name begin with all parts of the base? *)
+PROCEDURE Under(data: BYTES; name: Bytes.Range; other: BYTES; base: Bytes.Range; unsure: BOOLEAN): BOOLEAN;
+VAR a, b, left, right, one, two: Bytes.Range; under: BOOLEAN;
+BEGIN
+  a := name; b := base;
+  ASSERT(DER.Take(data, a, DER.Sequence, left)); ASSERT(DER.Take(other, b, DER.Sequence, right)); under := TRUE;
+  WHILE under & (right.count > 0) DO
+    under := left.count > 0;
+    IF under THEN
+      ASSERT(DER.Take(data, left, DER.Set, a)); ASSERT(DER.Take(other, right, DER.Set, b));
+      IF ~DER.Same(data, a, other, b) THEN
+        ASSERT(DER.Take(data, a, DER.Sequence, one)); ASSERT(DER.Take(other, b, DER.Sequence, two));
+        IF a.count + b.count > 0 THEN under := unsure ELSE under := SamePair(data, one, other, two, unsure) END
+      END
+    END
+  END;
+  RETURN under
+END Under;
+
+(* Is an address of mail in the base: a mailbox, a host, or what is below a host after a dot? *)
+PROCEDURE MailIn(data: BYTES; name: Bytes.Range; other: BYTES; base: Bytes.Range; unsure: BOOLEAN): BOOLEAN;
+VAR host, i, sign: INTEGER; fits, box: BOOLEAN;
+BEGIN
+  host := name.count; WHILE (host > 0) & (data[name.start + host - 1] # ORD("@")) DO DEC(host) END;
+  box := FALSE; sign := base.count; WHILE (sign > 0) & (other[base.start + sign - 1] # ORD("@")) DO DEC(sign) END;
+  box := sign > 0;
+  IF base.count = 0 THEN fits := TRUE
+  ELSIF host = 0 THEN fits := unsure
+  ELSIF box THEN
+    fits := SameFrom(data, name, 0, other, base, 0);
+    IF fits & ~unsure THEN
+      (* Only the host may differ in its case. *)
+      i := 0; WHILE (i < host) & (data[name.start + i] = other[base.start + i]) DO INC(i) END; fits := i = host
+    END
+  ELSIF other[base.start] = ORD(".") THEN fits := Below(data, name, host, other, base)
+  ELSE fits := SameFrom(data, name, host, other, base, 0) END;
+  RETURN fits
+END MailIn;
+
+PROCEDURE AddressIn(data: BYTES; address: Bytes.Range; other: BYTES; base: Bytes.Range): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  i := 0;
+  IF base.count = 2*address.count THEN
+    WHILE (i < address.count) & (BITS(data[address.start + i]) * BITS(other[base.start + address.count + i]) =
+        BITS(other[base.start + i]) * BITS(other[base.start + address.count + i])) DO INC(i) END
+  END;
+  RETURN (i = address.count) & (base.count = 2*address.count)
+END AddressIn;
+
+(* Is a name in the base of a constraint? unsure is the answer where this library cannot tell: FALSE for
+   what is permitted and TRUE for what is excluded, so that a doubt never lets a name through. *)
+PROCEDURE Within(data: BYTES; tag: INTEGER; part: Bytes.Range; other: BYTES; base: Bytes.Range; unsure: BOOLEAN): BOOLEAN;
+VAR within: BOOLEAN;
+BEGIN
+  IF tag = F.DNS THEN
+    within := Below(data, part, 0, other, base);
+    (* An asterisk may stand for the very label that is excluded. *)
+    IF ~within & unsure & IsWildcard(data, part) THEN within := SameFrom(data, part, 1, other, base, DotIn(other, base, 0)) END
+  ELSIF tag = F.IP THEN within := AddressIn(data, part, other, base)
+  ELSIF tag = F.Email THEN within := MailIn(data, part, other, base, unsure)
+  ELSIF tag = F.Directory THEN within := Under(data, part, other, base, unsure)
+  ELSE within := unsure END;
+  RETURN within
+END Within;
+
+(* Does one name respect all constraints of an issuer? Every comparison costs 1 of work. *)
+PROCEDURE Respects(data: BYTES; tag: INTEGER; part: Bytes.Range; other: BYTES; constraints: Bytes.Range; VAR work: INTEGER): BOOLEAN;
+VAR rest, list, base: Bytes.Range; kind: INTEGER; permitted, limited, found, ok: BOOLEAN;
+BEGIN
+  rest := constraints; list.count := 0; limited := FALSE; found := FALSE; ok := TRUE;
+  WHILE ok & (work > 0) & (rest.count + list.count > 0) DO
+    ASSERT(F.TakeConstraint(other, rest, list, permitted, kind, base)); DEC(work);
+    IF kind = tag THEN
+      IF ~permitted THEN ok := ~Within(data, tag, part, other, base, TRUE)
+      ELSE limited := TRUE; found := found OR Within(data, tag, part, other, base, FALSE) END
+    END
+  END;
+  RETURN ok & (found OR ~limited)
+END Respects;
+
+(* Do all names of a certificate respect the constraints of one above it? Its subject counts as a
+   directory name, and mail addresses in the subject count as such.
+   work goes down to 0 when this took too long. The answer then means nothing. *)
+PROCEDURE Allowed*(data: BYTES; f: F.Fields; other: BYTES; issuer: F.Fields; VAR work: INTEGER): BOOLEAN;
+VAR rest, sets, pairs, pair, part: Bytes.Range; tag: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := TRUE;
+  IF issuer.constraintCount > 0 THEN
+    rest := f.names;
+    WHILE ok & (work > 0) & (rest.count > 0) DO
+      ASSERT(F.TakeGeneral(data, rest, FALSE, tag, part));
+      ok := Respects(data, tag, part, other, issuer.constraints, work)
+    END;
+    rest := f.subject; ASSERT(DER.Take(data, rest, DER.Sequence, sets));
+    IF sets.count > 0 THEN ok := ok & Respects(data, F.Directory, f.subject, other, issuer.constraints, work) END;
+    WHILE ok & (work > 0) & (sets.count > 0) DO
+      ASSERT(DER.Take(data, sets, DER.Set, pairs));
+      WHILE pairs.count > 0 DO
+        ASSERT(DER.Take(data, pairs, DER.Sequence, pair)); ASSERT(DER.TakeName(data, pair, part));
+        IF DER.Is(data, part, "2A864886F70D010901") THEN
+          ASSERT(DER.Next(data, pair, tag, part));
+          ok := ok & Respects(data, F.Email, part, other, issuer.constraints, work)
+        END
+      END
+    END
+  END;
+  RETURN ok
+END Allowed;
+
+(* 1.3.6.1.5.5.7.3.1 *)
+PROCEDURE Dotted*(data: BYTES; name: Bytes.Range): STRING;
+VAR w: Writer;
+BEGIN PutDotted(w, data, name); RETURN Finish(w) END Dotted;
+
+(* Text for people: hidden characters as hexadecimal digits after a backslash, and no more than most characters. *)
+PROCEDURE Show*(text: STRING; most: INTEGER): STRING;
+VAR w: Writer; i, j, used: INTEGER; few: ARRAY 4 OF BYTE;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN
+  i := 0;
+  WHILE (i < LEN(text)) & (i < most) DO
+    used := 0; ASSERT(UTF8.Encode(few, used, ORD(text[i])) = UTF8.Ok);
+    FOR j := 0 TO used - 1 DO
+      IF Hidden(ORD(text[i])) THEN Put(w, ORD("\\")); PutHex(w, few[j]) ELSE Put(w, few[j]) END
+    END;
+    INC(i)
+  END;
+  IF i < LEN(text) THEN PutText(w, "...") END;
+  RETURN Finish(w)
+END Show;
+END TLS.Internal.Names.

@@ -1,0 +1,239 @@
+MODULE Main;
+(* Damaged certificates, and chains made to cost much. Nothing may trap, and nothing damaged may be accepted. *)
+IMPORT Certificates := TLS.Certificates, Forge, Random, Text;
+
+CONST Now = Forge.Start + Forge.Day; Host = "www.example.org";
+
+TYPE Block = ARRAY 4096 OF BYTE;
+
+VAR roots, helpers: Certificates.List; leaf: Block; size: INTEGER;
+
+(* The status of reading and, if that worked, of verifying. All that can be asked is asked. *)
+PROCEDURE Try(data: BYTES): INTEGER;
+VAR list: Certificates.List; errorAt, status, i, j: INTEGER; options: Certificates.Options; report: Certificates.Report;
+    c: Certificates.Certificate; name: Certificates.Name; limit: Certificates.Constraint;
+BEGIN
+  errorAt := -7; status := Certificates.Read(data, list, errorAt);
+  IF status # Certificates.Ok THEN ASSERT((Certificates.Count(list) = 0) & (errorAt >= -1) & (errorAt <= LEN(data)))
+  ELSE
+    FOR i := 0 TO Certificates.Count(list) - 1 DO
+      ASSERT(Certificates.Get(list, i, c)); ASSERT(LEN(Certificates.FormatTime(c.notAfter)) = 20);
+      FOR j := 0 TO c.names - 1 DO ASSERT(Certificates.GetName(c, j, name)) END;
+      FOR j := 0 TO c.constraints - 1 DO ASSERT(Certificates.GetConstraint(c, j, limit)) END
+    END;
+    ASSERT(Certificates.Get(helpers, 0, c)); ASSERT(Certificates.Add(c.der, list, errorAt) = Certificates.Ok);
+    options.host := Host; options.now := Now; options.purpose := Certificates.Server;
+    status := Certificates.VerifyWith(list, roots, options, report);
+    ASSERT((LEN(Certificates.Explain(report)) > 20) & (LEN(Certificates.Explain(report)) < 600))
+  END;
+  RETURN status
+END Try;
+
+PROCEDURE Copy(count: INTEGER): BYTES;
+VAR block: ARRAY 64 OF BYTE; one: ARRAY 1 OF BYTE; all: BYTES; i, j: INTEGER;
+BEGIN
+  i := 0;
+  WHILE i < count DO
+    IF count - i >= 64 THEN FOR j := 0 TO 63 DO block[j] := leaf[i + j] END; all := all + BYTES(block); INC(i, 64)
+    ELSE one[0] := leaf[i]; all := all + BYTES(one); INC(i) END
+  END;
+  RETURN all
+END Copy;
+
+PROCEDURE Prepare;
+VAR s: Forge.Spec; der: BYTES; errorAt: INTEGER;
+BEGIN
+  Forge.Authority(s, "Root", 100, "Root", 100); ASSERT(Certificates.Read(Forge.Issue(s), roots, errorAt) = Certificates.Ok);
+  Forge.Authority(s, "Middle", 101, "Root", 100); s.constraints := Forge.Exclude(Forge.Directory(Forge.Named("x")));
+  ASSERT(Certificates.Read(Forge.Issue(s), helpers, errorAt) = Certificates.Ok);
+  Forge.Leaf(s); s.issuer := "Middle"; s.signer := 101; s.names := s.names + (Forge.IP("0A010203") + (Forge.Mail("a@b.example") + Forge.Directory(Forge.Named("y"))));
+  der := Forge.Issue(s); size := LEN(der); leaf := der; ASSERT(Try(Copy(size)) = Certificates.Ok)
+END Prepare;
+
+PROCEDURE Damage;
+VAR r: Random.State; i, j, at, old, value, times, status: INTEGER; kept: Block; read: INTEGER; whole: BYTES;
+BEGIN
+  kept := leaf; read := 0; whole := Copy(size);
+  (* Every byte, with one bit changed. *)
+  FOR i := 0 TO size - 1 DO
+    old := leaf[i]; leaf[i] := old - old MOD LSL(1, i MOD 8 + 1) + (old + LSL(1, i MOD 8)) MOD LSL(1, i MOD 8 + 1);
+    ASSERT(leaf[i] # old); status := Try(Copy(size)); ASSERT(status # Certificates.Ok); leaf[i] := old;
+    IF status > Certificates.NoCertificate THEN INC(read) END
+  END;
+  (* Both ways have to be seen: refused while reading and refused while verifying. *)
+  ASSERT((read > 50) & (read < size - 50));
+  (* Every cut. *)
+  FOR i := 0 TO size - 1 DO
+    status := Try(Copy(i)); ASSERT((status = Certificates.Truncated) OR (i < 2) & (status = Certificates.NoCertificate))
+  END;
+  (* Several bytes at once. *)
+  Random.Seed(r, 5280);
+  FOR times := 1 TO 3000 DO
+    FOR j := 0 TO times MOD 4 DO ASSERT(Random.Below(r, size, at)); ASSERT(Random.Below(r, 256, value)); leaf[at] := value END;
+    IF Copy(size) # whole THEN ASSERT(Try(Copy(size)) # Certificates.Ok) END;
+    leaf := kept
+  END;
+  (* Noise that begins like a certificate. *)
+  FOR times := 1 TO 3000 DO
+    FOR j := 0 TO 199 DO
+      ASSERT(Random.Below(r, 256, value));
+      IF ODD(value) THEN leaf[j] := kept[value] ELSE leaf[j] := value DIV 2 END
+    END;
+    leaf[0] := 30H; leaf[1] := 81H; leaf[2] := 197; ASSERT(Try(Copy(200)) # Certificates.Ok)
+  END;
+  leaf := kept
+END Damage;
+
+PROCEDURE Check(chain: BYTES): INTEGER;
+VAR list: Certificates.List; errorAt: INTEGER;
+BEGIN
+  ASSERT(Certificates.Read(chain, list, errorAt) = Certificates.Ok);
+  RETURN Certificates.Verify(list, roots, Host, Now)
+END Check;
+
+(* Authorities that have all signed each other: there are thousands of paths, and none ends. *)
+PROCEDURE Crossed(count: INTEGER): BYTES;
+VAR s: Forge.Spec; chain: BYTES; i, j: INTEGER;
+BEGIN
+  Forge.Leaf(s); s.issuer := "A0"; s.signer := 110; chain := Forge.Issue(s);
+  FOR i := 0 TO count - 1 DO
+    FOR j := 0 TO count - 1 DO
+      IF i # j THEN Forge.Authority(s, "A" + Text.FromInt(i), 110 + i, "A" + Text.FromInt(j), 110 + j); chain := chain + Forge.Issue(s) END
+    END
+  END;
+  RETURN chain
+END Crossed;
+
+(* So many names in one certificate, and so many constraints above them. *)
+PROCEDURE Named(names, constraints: INTEGER): INTEGER;
+VAR s: Forge.Spec; chain, all, tree: BYTES; i: INTEGER;
+BEGIN
+  Forge.Leaf(s); s.issuer := "Middle"; s.signer := 101;
+  FOR i := 2 TO names DO all := all + Forge.DNS("a.example") END; s.names := s.names + all; chain := Forge.Issue(s);
+  all := Forge.Hex("");
+  Forge.Authority(s, "Middle", 101, "Root", 100);
+  FOR i := 1 TO constraints DO tree := tree + Forge.S(Forge.DNS("b.example")) END;
+  IF constraints > 0 THEN s.constraints := Forge.T(0A1H, tree) END;
+  RETURN Check(chain + Forge.Issue(s))
+END Named;
+
+PROCEDURE Work;
+VAR s: Forge.Spec; chain, one: BYTES; i, errorAt: INTEGER; list, more: Certificates.List;
+
+  (* A leaf, so many authorities of the right name that did not sign it, and the right one at the end. names: the certificates say how their
+     keys are called. *)
+  PROCEDURE Renewed(count: INTEGER; names: BOOLEAN): INTEGER;
+  VAR s: Forge.Spec; chain: BYTES; i: INTEGER;
+  BEGIN
+    Forge.Leaf(s); s.issuer := "Middle"; s.signer := 101; IF names THEN s.more := Forge.KeyNames(1, 101) END; chain := Forge.Issue(s);
+    FOR i := 1 TO count DO
+      Forge.Authority(s, "Middle", 120, "Root", 100); s.serial := i; IF names THEN s.more := Forge.KeyNames(120, 100) END; chain := chain + Forge.Issue(s)
+    END;
+    Forge.Authority(s, "Middle", 101, "Root", 100); IF names THEN s.more := Forge.KeyNames(101, 100) END;
+    RETURN Check(chain + Forge.Issue(s))
+  END Renewed;
+
+  (* An authority that has kept its key and was renewed so many times. The old certificates are out of date and come first. All of them are trusted, or
+     all come with the chain. renewed: there is a new one. until and signer are for the first of the old ones. *)
+  PROCEDURE Kept(count: INTEGER; trusted, renewed: BOOLEAN; until, signer: INTEGER): INTEGER;
+  VAR s: Forge.Spec; leaf, old: BYTES; i, errorAt: INTEGER; list, known: Certificates.List;
+  BEGIN
+    Forge.Leaf(s); s.issuer := "Middle"; s.signer := signer; s.more := Forge.KeyNames(1, 101); leaf := Forge.Issue(s);
+    FOR i := 1 TO count + ORD(renewed) DO
+      Forge.Authority(s, "Middle", 101, "Root", 100); s.serial := i; s.more := Forge.KeyNames(101, 100); s.from := Forge.Start - Forge.Day; s.until := Now - 1;
+      IF i = 1 THEN s.until := until END; IF i > count THEN s.until := Now END;
+      old := old + Forge.Issue(s)
+    END;
+    IF trusted THEN ASSERT(Certificates.Read(leaf, list, errorAt) = Certificates.Ok); ASSERT(Certificates.Read(old, known, errorAt) = Certificates.Ok)
+    ELSE ASSERT(Certificates.Read(leaf + old, list, errorAt) = Certificates.Ok); known := roots END;
+    RETURN Certificates.Verify(list, known, Host, Now)
+  END Kept;
+BEGIN
+  ASSERT(Check(Crossed(3)) = Certificates.UnknownIssuer);
+  ASSERT(Check(Crossed(9)) = Certificates.TooMuchWork);
+
+  (* A long list of wrong issuers does not hide the right one, if there is some work left. *)
+  ASSERT(Renewed(Certificates.MaxSignatures - 2, FALSE) = Certificates.Ok); ASSERT(Renewed(Certificates.MaxSignatures - 1, FALSE) = Certificates.TooMuchWork);
+  (* If the certificates say whose key it was, many old ones cost nothing. *)
+  ASSERT(Renewed(200, TRUE) = Certificates.Ok); (* renewed *)
+  (* But they only change the order. A certificate that names another key is accepted all the same. *)
+  Forge.Leaf(s); s.issuer := "Middle"; s.signer := 101; s.more := Forge.KeyNames(1, 120); chain := Forge.Issue(s); Forge.Authority(s, "Middle", 101, "Root", 100); s.more := Forge.KeyNames(101, 121);
+  ASSERT(Check(chain + Forge.Issue(s)) = Certificates.Ok); (* misnamed *)
+
+  (* What is out of date costs no signature: below the limit, at it, above it and far away from it. *)
+  FOR i := 0 TO 1 DO
+    ASSERT(Kept(Certificates.MaxSignatures - 1, i = 0, TRUE, Now - 1, 101) = Certificates.Ok); ASSERT(Kept(Certificates.MaxSignatures, i = 0, TRUE, Now - 1, 101) = Certificates.Ok); (* kept *)
+    ASSERT(Kept(Certificates.MaxSignatures + 1, i = 0, TRUE, Now - 1, 101) = Certificates.Ok); ASSERT(Kept(300, i = 0, TRUE, Now - 1, 101) = Certificates.Ok);
+    (* Its last second is still in time, and the second after it is not. *)
+    ASSERT(Kept(1, i = 0, FALSE, Now, 101) = Certificates.Ok); ASSERT(Kept(1, i = 0, FALSE, Now - 1, 101) = Certificates.Expired); (* told *)
+    (* Expired means that all else is right, so without a new one the signatures count again. *)
+    ASSERT(Kept(1, i = 0, FALSE, Now - 1, 102) = Certificates.NotAuthentic); ASSERT(Kept(Certificates.MaxSignatures, i = 0, TRUE, Now - 1, 102) = Certificates.TooMuchWork)
+  END;
+  ASSERT(Kept(Certificates.MaxSignatures, TRUE, FALSE, Now - 1, 101) = Certificates.Expired); ASSERT(Kept(Certificates.MaxSignatures + 1, TRUE, FALSE, Now - 1, 101) = Certificates.TooMuchWork);
+
+  ASSERT(Named(Certificates.MaxNames, 40) = Certificates.Ok);
+  ASSERT(Named(Certificates.MaxNames, Certificates.MaxNames) = Certificates.TooMuchWork);
+
+  (* As many certificates as a list holds, and one more. *)
+  Forge.Leaf(s); one := Forge.Issue(s); chain := Forge.Hex("");
+  FOR i := 1 TO Certificates.MaxCertificates DO chain := chain + one END;
+  ASSERT(Certificates.Read(chain, list, errorAt) = Certificates.Ok); ASSERT(Certificates.Count(list) = Certificates.MaxCertificates);
+  ASSERT(Certificates.Verify(list, roots, Host, Now) = Certificates.Ok);
+  more := list; ASSERT(Certificates.Add(one, list, errorAt) = Certificates.TooLarge);
+  ASSERT((errorAt = 0) & (Certificates.Count(list) = Certificates.MaxCertificates));
+  ASSERT(Certificates.Read(chain + one, more, errorAt) = Certificates.TooLarge); ASSERT(errorAt = LEN(chain))
+END Work;
+
+(* A path of so many certificates, with both ends. *)
+PROCEDURE Long(length: INTEGER): INTEGER;
+VAR s: Forge.Spec; chain: BYTES; i: INTEGER;
+BEGIN
+  Forge.Leaf(s); s.issuer := "B1"; s.signer := 131; chain := Forge.Issue(s);
+  FOR i := 1 TO length - 2 DO
+    IF i = length - 2 THEN Forge.Authority(s, "B" + Text.FromInt(i), 130 + i, "Root", 100)
+    ELSE Forge.Authority(s, "B" + Text.FromInt(i), 130 + i, "B" + Text.FromInt(i + 1), 131 + i) END;
+    chain := chain + Forge.Issue(s)
+  END;
+  RETURN Check(chain)
+END Long;
+
+(* The status of reading one certificate with this many bytes of an unknown extension, and its size. *)
+PROCEDURE Filled(count: INTEGER; VAR size: INTEGER): INTEGER;
+VAR s: Forge.Spec; der, filler: BYTES; list: Certificates.List; errorAt, i: INTEGER; block: ARRAY 1000 OF BYTE;
+BEGIN
+  FOR i := 1 TO count DIV 1000 DO filler := filler + BYTES(block) END;
+  FOR i := 1 TO count MOD 1000 DO filler := filler + Forge.Byte(0) END;
+  Forge.Leaf(s); s.more := Forge.Extension("2A0304", FALSE, filler); der := Forge.Issue(s); size := LEN(der);
+  RETURN Certificates.Read(der, list, errorAt)
+END Filled;
+
+PROCEDURE Extended(count: INTEGER): INTEGER;
+VAR s: Forge.Spec; list: Certificates.List; i, errorAt: INTEGER; digits: STRING;
+BEGIN
+  Forge.Leaf(s); digits := "0123456789ABCDEF";
+  FOR i := 0 TO count - 1 DO s.extensions := s.extensions + Forge.Extension("2A03" + (STR(digits[9 + i DIV 256]) + (STR(digits[i DIV 16 MOD 16]) + ("0" + STR(digits[i MOD 16])))), FALSE, Forge.Hex("0500")) END;
+  RETURN Certificates.Read(Forge.Issue(s), list, errorAt)
+END Extended;
+
+PROCEDURE Limits;
+VAR size, large: INTEGER; s: Forge.Spec; list: Certificates.List; errorAt, i: INTEGER;
+BEGIN
+  ASSERT(Long(3) = Certificates.Ok);
+  ASSERT(Long(Certificates.MaxPath) = Certificates.Ok); ASSERT(Long(Certificates.MaxPath + 1) = Certificates.PathTooLong);
+  ASSERT(Filled(65000, size) = Certificates.Ok); large := 65000 + Certificates.MaxBytes - size;
+  ASSERT((Filled(large, size) = Certificates.Ok) & (size = Certificates.MaxBytes));
+  ASSERT((Filled(large + 1, size) = Certificates.TooLarge) & (size = Certificates.MaxBytes + 1));
+  ASSERT(Extended(256) = Certificates.Ok); ASSERT(Extended(257) = Certificates.TooLarge);
+  Forge.Leaf(s); s.names := Forge.Hex("");
+  FOR i := 0 TO Certificates.MaxNames DO s.names := s.names + Forge.DNS("a.example") END;
+  ASSERT(Certificates.Read(Forge.Issue(s), list, errorAt) = Certificates.TooLarge)
+END Limits;
+
+PROCEDURE main(): INTEGER;
+VAR none: Certificates.List;
+BEGIN
+  Prepare; Damage; Work; Limits;
+  Forge.Forget; roots := none; helpers := none;
+  RETURN 0
+END main;
+END Main.

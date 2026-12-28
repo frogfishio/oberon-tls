@@ -1,0 +1,107 @@
+MODULE Main;
+(* Writes Vectors.ob, for tests/src: chains with RSA, ECDSA and Ed25519 that OpenSSL made, each judged by `openssl verify`.
+   Arguments: the openssl program. Works in the current folder. The private keys stay there and are not needed again. *)
+IMPORT Certificates := TLS.Certificates, Forge, IO, IO.Console, IO.Files, Judge, Process, Text;
+
+VAR program, text: STRING; count: INTEGER;
+
+PROCEDURE Do(command: STRING);
+VAR report: Files.Report; said: STRING;
+BEGIN
+  IF Judge.Run(program + (" " + (command + " >said.txt 2>&1"))) # 0 THEN
+    ASSERT(Files.ReadText("said.txt", 100000, said, report) = IO.Ok);
+    ASSERT(Console.PrintLine(command + ("\n" + said)) = IO.Ok); ASSERT(FALSE)
+  END
+END Do;
+
+PROCEDURE Key(name, kind: STRING);
+BEGIN Do("genpkey -out " + (name + (".key -algorithm " + kind))) END Key;
+
+PROCEDURE Save(path, value: STRING);
+VAR report: Files.Report;
+BEGIN ASSERT(Files.WriteText(path, value, report) = IO.Ok) END Save;
+
+(* name.key gets a certificate name.pem, signed by issuer. *)
+PROCEDURE Issue(name, issuer, options: STRING; authority: BOOLEAN);
+VAR extensions: STRING;
+BEGIN
+  IF authority THEN extensions := "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n"
+  ELSE extensions := "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:www.example.org,IP:192.0.2.7,IP:2001:db8::1\nsubjectKeyIdentifier=hash\n" END;
+  Save("extensions.txt", extensions);
+  Do("req -new -key " + (name + (".key -out request.pem -subj /C=SE/O=Example/CN=" + name)));
+  Do("x509 -req -in request.pem -out " + (name + (".pem -extfile extensions.txt -not_before 20260101000000Z -not_after 20360101000000Z " + (options + (
+    " -CA " + (issuer + (".pem -CAkey " + (issuer + ".key"))))))))
+END Issue;
+
+PROCEDURE Root(name, options: STRING);
+BEGIN
+  Save("extensions.txt", "[req]\ndistinguished_name=d\n[d]\n[x]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n");
+  Do("req -x509 -config extensions.txt -extensions x -key " + (name + (".key -out " + (name + (".pem -subj /C=SE/O=Example/CN=" + (name
+    + (" -not_before 20260101000000Z -not_after 20360101000000Z " + options)))))))
+END Root;
+
+PROCEDURE Load(name: STRING): BYTES;
+VAR data: BYTES; list: Certificates.List; certificate: Certificates.Certificate; errorAt: INTEGER; report: Files.Report;
+BEGIN
+  ASSERT(Files.ReadAll(name + ".pem", 100000, data, report) = IO.Ok); ASSERT(Certificates.Read(data, list, errorAt) = Certificates.Ok);
+  ASSERT(Certificates.Get(list, 0, certificate));
+  RETURN certificate.der
+END Load;
+
+(* The case for leaf, middle and root. want is the name of the status, and OpenSSL must agree on whether it is Ok. *)
+PROCEDURE Add(title, leaf, middle, root, want: STRING; agrees: BOOLEAN);
+VAR chain: BYTES; said: STRING; accepts: BOOLEAN; certificate: BYTES;
+BEGIN
+  chain := Load(leaf); certificate := chain; IF middle # "" THEN chain := chain + Load(middle) END;
+  accepts := Judge.Accepts(chain, Load(root), "www.example.org", Forge.Start + 100*Forge.Day, Certificates.Server, said);
+  ASSERT(Console.PrintLine(title + (": " + (want + (" | " + said)))) = IO.Ok);
+  ASSERT((accepts = (want = "Ok")) = agrees);
+  text := text + ("  | " + (Text.FromInt(count) + (": name := \"" + (title + ("\"; want := Certificates." + (want + ";\n      chain := \"\"\"\n"))))));
+  text := text + Forge.PEM(certificate); IF middle # "" THEN text := text + Forge.PEM(Load(middle)) END;
+  text := text + ("\"\"\";\n      roots := \"\"\"\n" + (Forge.PEM(Load(root)) + "\"\"\"\n")); INC(count)
+END Add;
+
+PROCEDURE main(): INTEGER;
+CONST PSS = "-sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:digest ";
+BEGIN
+  ASSERT(Process.Argument(0, program) = Process.Ok);
+  Key("rsaroot", "RSA -pkeyopt rsa_keygen_bits:2048"); Root("rsaroot", "-sha256");
+  Key("rsamiddle", "RSA -pkeyopt rsa_keygen_bits:3072"); Issue("rsamiddle", "rsaroot", "-sha384", TRUE);
+  Key("rsaleaf", "RSA -pkeyopt rsa_keygen_bits:2048"); Issue("rsaleaf", "rsamiddle", "-sha512", FALSE);
+  Add("RSA", "rsaleaf", "rsamiddle", "rsaroot", "Ok", TRUE);
+  Issue("rsaleaf", "rsamiddle", "-sha256 " + PSS, FALSE); Add("RSA-PSS with SHA-256", "rsaleaf", "rsamiddle", "rsaroot", "Ok", TRUE);
+  Issue("rsaleaf", "rsamiddle", "-sha384 " + PSS, FALSE); Add("RSA-PSS with SHA-384", "rsaleaf", "rsamiddle", "rsaroot", "Ok", TRUE);
+  Issue("rsaleaf", "rsamiddle", "-sha512 " + PSS, FALSE); Add("RSA-PSS with SHA-512", "rsaleaf", "rsamiddle", "rsaroot", "Ok", TRUE);
+  Issue("rsaleaf", "rsamiddle", "-sha256 -sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:20", FALSE);
+  Add("RSA-PSS with a short salt", "rsaleaf", "rsamiddle", "rsaroot", "Unsupported", FALSE);
+  Issue("rsaleaf", "rsamiddle", "-sha1", FALSE); Add("SHA-1", "rsaleaf", "rsamiddle", "rsaroot", "WeakAlgorithm", TRUE);
+  Key("small", "RSA -pkeyopt rsa_keygen_bits:1024"); Issue("small", "rsamiddle", "-sha256", FALSE); Add("RSA of 1024 bits", "small", "rsamiddle", "rsaroot", "WeakKey", TRUE);
+  Key("small", "RSA -pkeyopt rsa_keygen_bits:2047"); Issue("small", "rsamiddle", "-sha256", FALSE); Add("RSA of 2047 bits", "small", "rsamiddle", "rsaroot", "WeakKey", FALSE);
+  Key("three", "RSA -pkeyopt rsa_keygen_bits:2048 -pkeyopt rsa_keygen_pubexp:3"); Root("three", "-sha256"); Issue("rsaleaf", "three", "-sha256", FALSE);
+  Add("RSA with the exponent 3", "rsaleaf", "", "three", "InvalidKey", FALSE);
+
+  Key("p256root", "EC -pkeyopt ec_paramgen_curve:P-256"); Root("p256root", "-sha256");
+  Key("p256middle", "EC -pkeyopt ec_paramgen_curve:P-256"); Issue("p256middle", "p256root", "-sha384", TRUE);
+  Key("p256leaf", "EC -pkeyopt ec_paramgen_curve:P-256"); Issue("p256leaf", "p256middle", "-sha512", FALSE);
+  Add("ECDSA P-256", "p256leaf", "p256middle", "p256root", "Ok", TRUE);
+  Key("p384root", "EC -pkeyopt ec_paramgen_curve:P-384"); Root("p384root", "-sha384");
+  Key("p384middle", "EC -pkeyopt ec_paramgen_curve:P-384"); Issue("p384middle", "p384root", "-sha256", TRUE);
+  Key("p384leaf", "EC -pkeyopt ec_paramgen_curve:P-384"); Issue("p384leaf", "p384middle", "-sha512", FALSE);
+  Add("ECDSA P-384", "p384leaf", "p384middle", "p384root", "Ok", TRUE);
+  Issue("p256leaf", "p384middle", "-sha1", FALSE); Add("ECDSA with SHA-1", "p256leaf", "p384middle", "p384root", "WeakAlgorithm", TRUE);
+
+  Key("edroot", "ED25519"); Root("edroot", ""); Key("edmiddle", "ED25519"); Issue("edmiddle", "edroot", "", TRUE);
+  Key("edleaf", "ED25519"); Issue("edleaf", "edmiddle", "", FALSE); Add("Ed25519", "edleaf", "edmiddle", "edroot", "Ok", TRUE);
+  Issue("edmiddle", "p384root", "-sha384", TRUE); Issue("rsaleaf", "edmiddle", "", FALSE); Add("all kinds in one path", "rsaleaf", "edmiddle", "p384root", "Ok", TRUE);
+
+  Key("p521root", "EC -pkeyopt ec_paramgen_curve:P-521"); Root("p521root", "-sha512"); Issue("p256leaf", "p521root", "-sha512", FALSE);
+  Add("a root on P-521", "p256leaf", "", "p521root", "Unsupported", FALSE);
+  Key("pssroot", "RSA-PSS -pkeyopt rsa_keygen_bits:2048"); Root("pssroot", "-sha256"); Issue("p256leaf", "pssroot", "-sha256", FALSE);
+  Add("a key for RSA-PSS only", "p256leaf", "", "pssroot", "Unsupported", FALSE);
+
+  Save("Vectors.ob", "MODULE Vectors;\n\n(* Written by tests/make with OpenSSL. Every chain is for www.example.org, 192.0.2.7 and 2001:db8::1, from 2026 to 2035. *)\nIMPORT Certificates := TLS.Certificates;\n\nPROCEDURE Get*(number: INTEGER; VAR name, chain, roots: STRING; VAR want: INTEGER): BOOLEAN;\nVAR ok: BOOLEAN;\nBEGIN\n  ok := TRUE;\n  CASE number OF\n"
+    + (text + "  ELSE ok := FALSE END;\n  RETURN ok\nEND Get;\nEND Vectors.\n"));
+  Forge.Forget; program := ""; text := "";
+  RETURN 0
+END main;
+END Main.

@@ -1,0 +1,69 @@
+MODULE Judge;
+
+(* Asks `openssl verify` about a chain. Files are written to the current folder. *)
+IMPORT Bytes, Certificates := TLS.Certificates, Children := Process.Children, DER := TLS.Internal.DER, Forge, IO, IO.Console, IO.Files, Process, Text;
+
+PROCEDURE Save*(path: STRING; list: BYTES; first, last: INTEGER);
+VAR rest, body, part: Bytes.Range; i: INTEGER; text: STRING; report: Files.Report;
+BEGIN
+  rest.start := 0; rest.count := LEN(list); i := 0;
+  WHILE rest.count > 0 DO
+    part.start := rest.start; ASSERT(DER.Take(list, rest, DER.Sequence, body)); part.count := rest.start - part.start;
+    IF (i >= first) & (i <= last) THEN text := text + Forge.PEM(DER.Copy(list, part)) END;
+    INC(i)
+  END;
+  ASSERT(Files.WriteText(path, text, report) = IO.Ok)
+END Save;
+
+(* The exit code of a shell command. *)
+PROCEDURE Run*(command: STRING): INTEGER;
+VAR child: Children.Child; args: ARRAY 2 OF STRING; outcome: Children.Outcome; status: INTEGER;
+BEGIN
+  args[0] := "-c"; args[1] := command;
+  ASSERT(Children.Start(child, "/bin/sh", args, 2) = Children.Ok);
+  REPEAT status := Children.Wait(child, 60000, outcome) UNTIL status # Children.Pending;
+  ASSERT((status = Children.Ok) & (Children.Kind(outcome) = Children.Exited));
+  RETURN Children.Code(outcome)
+END Run;
+
+PROCEDURE Program(): STRING;
+VAR program: STRING;
+BEGIN
+  IF Process.Argument(0, program) # Process.Ok THEN program := "openssl" END;
+  RETURN program
+END Program;
+
+(* Does OpenSSL accept it? said is what it printed. Level 2 forbids SHA-1 and RSA below 2048 bits, and
+   -partial_chain trusts everything in roots as it is, both as this library does. *)
+PROCEDURE Accepts*(chain, roots: BYTES; host: STRING; now, purpose: INTEGER; VAR said: STRING): BOOLEAN;
+VAR command: STRING; count, code, errorAt: INTEGER; list: Certificates.List; report: Files.Report;
+BEGIN
+  ASSERT(Certificates.Read(chain, list, errorAt) = Certificates.Ok); count := Certificates.Count(list);
+  Save("leaf.pem", chain, 0, 0); Save("rest.pem", chain, 1, count); Save("roots.pem", roots, 0, 100000);
+  command := Program() + " verify -partial_chain -auth_level 2 -no-CApath -no-CAstore -CAfile roots.pem";
+  IF count > 1 THEN command := command + " -untrusted rest.pem" END;
+  command := command + (" -attime " + Text.FromInt(now));
+  IF purpose = Certificates.Client THEN command := command + " -purpose sslclient" ELSE command := command + " -purpose sslserver" END;
+  IF host # "" THEN
+    IF Text.Contains(host, ":") OR (host[0] >= "0") & (host[0] <= "9") THEN command := command + (" -verify_ip " + host)
+    ELSE command := command + (" -verify_hostname " + host) END
+  END;
+  code := Run(command + " leaf.pem >said.txt 2>&1");
+  ASSERT(Files.ReadText("said.txt", 100000, said, report) = IO.Ok);
+  (* 2 is a certificate that is not accepted. OpenSSL takes no host with a dot at the end, and says so with 1. *)
+  IF (code = 1) & Text.EndsWith(host, ".") THEN code := 2 END;
+  IF (code # 0) & (code # 2) THEN ASSERT(Console.PrintLine(command + (" gave " + (Text.FromInt(code) + (": " + said)))) = IO.Ok) END;
+  ASSERT((code = 0) OR (code = 2));
+  RETURN code = 0
+END Accepts;
+
+(* What OpenSSL reads in a certificate. *)
+PROCEDURE Show*(der: BYTES): STRING;
+VAR said: STRING; report: Files.Report;
+BEGIN
+  Save("leaf.pem", der, 0, 0);
+  ASSERT(Run(Program() + " x509 -in leaf.pem -noout -subject -issuer -serial -dates -dateopt iso_8601 -nameopt RFC2253,-esc_msb >said.txt 2>&1") = 0);
+  ASSERT(Files.ReadText("said.txt", 100000, said, report) = IO.Ok);
+  RETURN said
+END Show;
+END Judge.

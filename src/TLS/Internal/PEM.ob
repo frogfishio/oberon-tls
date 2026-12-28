@@ -1,0 +1,78 @@
+MODULE TLS.Internal.PEM;
+
+(* Private to this package. Finds the certificates in a PEM file, RFC 7468. Text around them and
+   blocks of other kinds, such as private keys, are skipped. *)
+IMPORT Bytes, Managed := Bytes.Managed, Base64 := Encoding.Base64, F := TLS.Internal.Fields;
+
+CONST
+  Most = 4*((F.MaxBytes + 2) DIV 3);   (* characters of base64 in one certificate. LIMITS.md#bytes-of-a-certificate *)
+  Dashes = "-----";
+
+TYPE
+  (* One certificate at a time, reused for all of a file. *)
+  Reader* = RECORD
+    at: INTEGER;
+    begin*: INTEGER;                     (* where the block begins that Next found last, or stopped in *)
+    block: ARRAY Most OF BYTE
+  END;
+
+(* The line at r.at without its end and the white space before it. *)
+PROCEDURE Line(data: BYTES; VAR at: INTEGER; VAR line: Bytes.Range);
+VAR stop: INTEGER;
+BEGIN
+  line.start := at;
+  WHILE (at < LEN(data)) & (data[at] # 10) DO INC(at) END;
+  stop := at; INC(at);
+  WHILE (stop > line.start) & ((data[stop - 1] = 13) OR (data[stop - 1] = 32) OR (data[stop - 1] = 9)) DO DEC(stop) END;
+  line.count := stop - line.start
+END Line;
+
+(* Does text stand at this place? *)
+PROCEDURE Here(data: BYTES; at: INTEGER; text: STRING): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  i := 0;
+  IF (at >= 0) & (LEN(text) <= LEN(data) - at) THEN
+    WHILE (i < LEN(text)) & (data[at + i] = ORD(text[i])) DO INC(i) END
+  END;
+  RETURN i = LEN(text)
+END Here;
+
+PROCEDURE Is(data: BYTES; line: Bytes.Range; text: STRING): BOOLEAN;
+BEGIN RETURN (line.count = LEN(text)) & Here(data, line.start, text) END Is;
+
+(* The next certificate as DER. An empty der with Ok means that there are no more. After a failure the next call goes
+   on behind the damaged one. *)
+PROCEDURE Next*(VAR r: Reader; data: BYTES; VAR der: BYTES): INTEGER;
+VAR line, part: Bytes.Range; empty: BYTES; status, used, size, wrong: INTEGER; found: BOOLEAN;
+BEGIN
+  status := F.Ok; found := FALSE; der := empty;
+  WHILE (status = F.Ok) & ~found & (r.at < LEN(data)) DO
+    Line(data, r.at, line);
+    IF Here(data, line.start, Dashes + "BEGIN ") THEN
+      r.begin := line.start; found := Is(data, line, "-----BEGIN CERTIFICATE-----");
+      IF ~Here(data, line.start + line.count - 5, Dashes) THEN status := F.Syntax END
+    END
+  END;
+  IF found THEN
+    used := 0; Line(data, r.at, line);
+    WHILE (status = F.Ok) & ~Here(data, line.start, Dashes) DO
+      IF r.at > LEN(data) THEN status := F.Truncated
+      ELSIF line.count > Most - used THEN status := F.TooLarge
+      ELSE ASSERT(Managed.CopyFrom(data, line, r.block, used)); INC(used, line.count); Line(data, r.at, line) END
+    END;
+    part.start := 0; part.count := used;
+    IF status = F.Ok THEN
+      IF ~Is(data, line, "-----END CERTIFICATE-----") THEN
+        IF r.at > LEN(data) THEN status := F.Truncated ELSE status := F.Syntax END;
+        IF Here(data, line.start, Dashes + "BEGIN ") THEN r.at := line.start END      (* It belongs to the next one. *)
+      ELSIF (Base64.Decode(r.block, part, r.block, size, wrong) # 0) OR (size = 0) THEN status := F.Syntax
+      ELSE
+        part.count := size;
+        ASSERT(Managed.FreezeRange(r.block, size, part, der) = Managed.Ok)
+      END
+    END
+  END;
+  RETURN status
+END Next;
+END TLS.Internal.PEM.

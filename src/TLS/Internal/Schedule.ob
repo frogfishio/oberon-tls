@@ -1,0 +1,173 @@
+MODULE TLS.Internal.Schedule;
+
+(* Private to this package. The key schedule of RFC 8446, section 7.1, and the running hash of the handshake.
+   Everything secret is in arrays that are wiped here once the next secret is made. Heap-free. *)
+IMPORT SYSTEM, Bytes, SHA256 := Crypto.Core.SHA256, SHA384 := Crypto.Core.SHA384, H256 := Crypto.Core.HMAC256, H384 := Crypto.Core.HMAC384;
+
+CONST
+  Most* = 48; MaxLabel* = 249; MaxExport* = 8160;   (* LIMITS.md#fixed-by-the-standard *)
+
+TYPE
+  (* The first size bytes count: 32 with SHA-256 and 48 with SHA-384. *)
+  Secret* = ARRAY Most OF BYTE;
+
+  (* The hash of all messages so far. Both are kept, because the first message goes out before the server chooses. *)
+  Transcript* = RECORD small: SHA256.State; large: SHA384.State END;
+
+  MAC = RECORD size: INTEGER; k256: H256.Key; s256: H256.State; k384: H384.Key; s384: H384.State END;
+
+  Keys* = RECORD
+    size*: INTEGER;
+    next: Secret;                         (* the handshake secret, later the master secret *)
+    client*, server*, exporter*: Secret
+  END;
+
+PROCEDURE Start*(VAR t: Transcript);
+BEGIN SHA256.Open(t.small); SHA384.Open(t.large) END Start;
+
+PROCEDURE Add*(VAR t: Transcript; data: ARRAY OF BYTE; start, count: INTEGER);
+VAR part: Bytes.Range;
+BEGIN
+  part.start := start; part.count := count;
+  ASSERT((SHA256.UpdateRange(t.small, data, part) = SHA256.Ok) & (SHA384.UpdateRange(t.large, data, part) = SHA384.Ok))
+END Add;
+
+(* The hash so far. t goes on. *)
+PROCEDURE HashOf*(t: Transcript; size: INTEGER; VAR hash: Secret);
+VAR small: SHA256.State; large: SHA384.State; short: SHA256.Digest; long: SHA384.Digest; i: INTEGER;
+BEGIN
+  IF size = SHA256.Size THEN
+    small := t.small; ASSERT(SHA256.Finish(small, short) = SHA256.Ok);
+    FOR i := 0 TO SHA256.Size - 1 DO hash[i] := short[i] END
+  ELSE
+    large := t.large; ASSERT(SHA384.Finish(large, long) = SHA384.Ok);
+    FOR i := 0 TO SHA384.Size - 1 DO hash[i] := long[i] END
+  END
+END HashOf;
+
+(* After a HelloRetryRequest the first message counts only as its hash. *)
+PROCEDURE Restart*(VAR t: Transcript; size: INTEGER);
+VAR hash: Secret; head: ARRAY 4 OF BYTE;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN
+  HashOf(t, size, hash); head[0] := 254; head[3] := size;
+  Start(t); Add(t, head, 0, 4); Add(t, hash, 0, size)
+END Restart;
+
+(* ---- HMAC and HKDF with either hash ---- *)
+
+PROCEDURE Begin(VAR m: MAC; size: INTEGER; key: Secret);
+VAR part: Bytes.Range;
+BEGIN
+  m.size := size; part.start := 0; part.count := size;
+  IF size = H256.Size THEN ASSERT((H256.LoadKeyRange(m.k256, key, part) = H256.Ok) & (H256.Open(m.s256, m.k256) = H256.Ok)); H256.WipeKey(m.k256)
+  ELSE ASSERT((H384.LoadKeyRange(m.k384, key, part) = H384.Ok) & (H384.Open(m.s384, m.k384) = H384.Ok)); H384.WipeKey(m.k384) END
+END Begin;
+
+PROCEDURE Update(VAR m: MAC; data: ARRAY OF BYTE; count: INTEGER);
+VAR part: Bytes.Range;
+BEGIN
+  part.start := 0; part.count := count;
+  IF count = 0 THEN
+  ELSIF m.size = H256.Size THEN ASSERT(H256.UpdateRange(m.s256, data, part) = H256.Ok)
+  ELSE ASSERT(H384.UpdateRange(m.s384, data, part) = H384.Ok) END
+END Update;
+
+PROCEDURE Finish(VAR m: MAC; VAR out: Secret);
+VAR short: H256.Tag; long: H384.Tag; i: INTEGER;
+BEGIN
+  IF m.size = H256.Size THEN
+    ASSERT(H256.Finish(m.s256, short) = H256.Ok); FOR i := 0 TO H256.Size - 1 DO out[i] := short[i] END; SYSTEM.WIPE(short)
+  ELSE
+    ASSERT(H384.Finish(m.s384, long) = H384.Ok); FOR i := 0 TO H384.Size - 1 DO out[i] := long[i] END; SYSTEM.WIPE(long)
+  END
+END Finish;
+
+PROCEDURE Extract(size: INTEGER; salt: Secret; material: ARRAY OF BYTE; count: INTEGER; VAR out: Secret);
+VAR m: MAC;
+BEGIN Begin(m, size, salt); Update(m, material, count); Finish(m, out) END Extract;
+
+(* HKDF-Expand-Label. Fills count bytes of out. *)
+PROCEDURE ExpandPart(size: INTEGER; secret: Secret; label: ARRAY OF BYTE; labelCount: INTEGER; context: Secret; contextCount: INTEGER; VAR out: ARRAY OF BYTE; count: INTEGER);
+VAR m: MAC; info: ARRAY 3 + 255 + 1 + Most + 1 OF BYTE; block: Secret; i, used: INTEGER;
+BEGIN
+  ASSERT((labelCount <= MaxLabel) & (count <= 255*size));   (* LIMITS.md#fixed-by-the-standard *)
+  info[0] := count DIV 256; info[1] := count MOD 256; info[2] := 6 + labelCount;
+  info[3] := ORD("t"); info[4] := ORD("l"); info[5] := ORD("s"); info[6] := ORD("1"); info[7] := ORD("3"); info[8] := ORD(" ");
+  used := 9;
+  FOR i := 0 TO labelCount - 1 DO info[used] := label[i]; INC(used) END;
+  info[used] := contextCount; INC(used);
+  FOR i := 0 TO contextCount - 1 DO info[used] := context[i]; INC(used) END;
+  INC(used);
+  FOR i := 0 TO count - 1 DO
+    IF i MOD size = 0 THEN
+      info[used - 1] := i DIV size + 1;
+      Begin(m, size, secret); IF i > 0 THEN Update(m, block, size) END;
+      Update(m, info, used); Finish(m, block)
+    END;
+    out[i] := block[i MOD size]
+  END;
+  SYSTEM.WIPE(block)
+END ExpandPart;
+
+PROCEDURE Expand*(size: INTEGER; secret: Secret; label: ARRAY OF BYTE; context: Secret; contextCount: INTEGER; VAR out: ARRAY OF BYTE; count: INTEGER);
+BEGIN ExpandPart(size, secret, label, LEN(label), context, contextCount, out, count) END Expand;
+
+(* ---- The schedule ---- *)
+
+PROCEDURE Wipe*(VAR k: Keys);
+BEGIN SYSTEM.WIPE(k.next); SYSTEM.WIPE(k.client); SYSTEM.WIPE(k.server); SYSTEM.WIPE(k.exporter) END Wipe;
+
+(* k.next := Extract(Derive(k.next, "derived"), material) *)
+PROCEDURE Advance(VAR k: Keys; material: ARRAY OF BYTE; count: INTEGER);
+VAR nothing: Transcript; hash, salt: Secret;
+BEGIN
+  Start(nothing); HashOf(nothing, k.size, hash);
+  Expand(k.size, k.next, "derived"::bytes, hash, k.size, salt, k.size);
+  Extract(k.size, salt, material, count, k.next); SYSTEM.WIPE(salt)
+END Advance;
+
+(* The secrets that protect the handshake, from the agreed secret and the hash up to ServerHello. *)
+PROCEDURE Handshake*(VAR k: Keys; size: INTEGER; shared: ARRAY OF BYTE; count: INTEGER; hash: Secret);
+VAR zero: Secret;
+BEGIN
+  k.size := size; Extract(size, zero, zero, size, k.next); Advance(k, shared, count);
+  Expand(size, k.next, "c hs traffic"::bytes, hash, size, k.client, size);
+  Expand(size, k.next, "s hs traffic"::bytes, hash, size, k.server, size)
+END Handshake;
+
+(* The secrets that protect the data, from the hash up to the Finished of the server. *)
+PROCEDURE Application*(VAR k: Keys; hash: Secret);
+VAR zero: Secret;
+BEGIN
+  Advance(k, zero, k.size);
+  Expand(k.size, k.next, "c ap traffic"::bytes, hash, k.size, k.client, k.size);
+  Expand(k.size, k.next, "s ap traffic"::bytes, hash, k.size, k.server, k.size);
+  Expand(k.size, k.next, "exp master"::bytes, hash, k.size, k.exporter, k.size);
+  SYSTEM.WIPE(k.next)
+END Application;
+
+(* What Finished must hold for the secret of its sender. *)
+PROCEDURE Finished*(size: INTEGER; secret, hash: Secret; VAR proof: Secret);
+VAR key: Secret; m: MAC;
+BEGIN
+  Expand(size, secret, "finished"::bytes, hash, 0, key, size);
+  Begin(m, size, key); Update(m, hash, size); Finish(m, proof); SYSTEM.WIPE(key)
+END Finished;
+
+(* The secret after a KeyUpdate. *)
+PROCEDURE Renew*(size: INTEGER; VAR secret: Secret);
+VAR fresh: Secret; i: INTEGER;
+BEGIN
+  Expand(size, secret, "traffic upd"::bytes, secret, 0, fresh, size);
+  FOR i := 0 TO size - 1 DO secret[i] := fresh[i] END; SYSTEM.WIPE(fresh)
+END Renew;
+
+(* The exporter of section 7.5, with an empty context. The label is the first count bytes. *)
+PROCEDURE Export*(k: Keys; label: ARRAY OF BYTE; count: INTEGER; VAR out: ARRAY OF BYTE);
+VAR nothing: Transcript; hash, secret: Secret;
+BEGIN
+  Start(nothing); HashOf(nothing, k.size, hash);
+  ExpandPart(k.size, k.exporter, label, count, hash, k.size, secret, k.size);
+  Expand(k.size, secret, "exporter"::bytes, hash, k.size, out, LEN(out)); SYSTEM.WIPE(secret)
+END Export;
+END TLS.Internal.Schedule.

@@ -1,0 +1,465 @@
+MODULE Peer;
+
+(* A server of TLS 1.3 that does what a test tells it, right or wrong. It is written from RFC 8446 on its own and
+   uses nothing of TLS.Internal, so that a mistake there does not repeat itself here. It keeps everything as BYTES
+   and hashes the whole transcript anew each time: slow and simple.
+
+   Play runs a script with one letter for each thing the server does:
+
+     H ServerHello            Q HelloRetryRequest       E EncryptedExtensions    R CertificateRequest
+     C Certificate            V CertificateVerify       F Finished               K a message of an unknown kind
+     T NewSessionTicket       U KeyUpdate               W KeyUpdate, wants one   S ChangeCipherSpec
+     D the record of data     e an empty record of data N close_notify           X user_canceled
+     A the alert in p.warning P the bytes in p.raw as they are                   Z a protected record of p.kind and p.raw
+     ( ) the messages between them go into one record *)
+IMPORT Bytes, Managed := Bytes.Managed, H256 := Crypto.SHA256, H384 := Crypto.SHA384, M256 := Crypto.HMAC256, M384 := Crypto.HMAC384,
+  Crypto.ECDH, Crypto.MLKEM768, Crypto.X25519, Crypto.Ed25519, G := Crypto.ExplicitNonce.AESGCM, C := Crypto.ExplicitNonce.ChaCha20Poly1305, Forge, Session := TLS.Session, Text;
+
+CONST
+  Big = 40000; None* = -1; Hybrid* = 11ECH;
+  (* What can be wrong with the share for the hybrid group. *)
+  Short* = 1; Long* = 2; ZeroCurve* = 3; Swapped* = 4; CurveAlone* = 5;
+
+TYPE
+  (* The keys of one direction. *)
+  Way* = RECORD secret*: BYTES; count: INTEGER; on: BOOLEAN END;
+
+  Server* = RECORD
+    (* What to do. Defaults gives a correct server. *)
+    version*, suite*, compression*, group*, selected*: INTEGER;     (* of ServerHello; selected is the real version *)
+    random*, public*, more*: BYTES;                                 (* more: further extensions of ServerHello *)
+    otherSession*, noShare*, noVersion*: BOOLEAN;
+    wrongShare*: INTEGER;
+    retryGroup*: INTEGER; cookie*: BYTES;
+    protocol*, chain*, warning*, raw*, data*: BYTES; kind*: INTEGER;
+    key*: INTEGER;                                                  (* number of the key that signs *)
+    scheme*: INTEGER; context*: STRING;
+    body*: ARRAY 26 OF BYTES; given*: ARRAY 26 OF BOOLEAN;          (* the content of a message, in place of the right one *)
+    tail*: ARRAY 26 OF BYTES;                                       (* what follows its content *)
+    flip*, cut*: CHAR; at*: INTEGER;                                (* a message with a wrong bit in byte at of its content, and one that ends there *)
+    padding*, piece*, chunk*: INTEGER;                              (* zeros in each record, bytes in each record of a message, bytes in each Supply *)
+
+    (* What the client did. *)
+    hello*, first*: BYTES; host*, protocols*, cookieBack*: BYTES; share, both, secret*, session: BYTES;
+    said*, got*: BYTES;                                             (* data from the client, and what the client read *)
+    alert*, hellos*, switches*, updates*: INTEGER; plain*, closed*, finished*, empty*: BOOLEAN;
+
+    log, handshake*, master*, exporter*: BYTES; mine*, theirs*, mineNext*, theirsNext*: Way; asked, merging, turn: BOOLEAN; merged: BYTES;
+    wire, messages: BYTES
+  END;
+
+VAR from, until: INTEGER;
+
+(* ---- Bytes ---- *)
+
+PROCEDURE N*(value, size: INTEGER): BYTES;
+VAR all: BYTES; i: INTEGER;
+BEGIN FOR i := size - 1 TO 0 BY -1 DO all := all + Forge.Byte(ASR(value, 8*i) MOD 256) END; RETURN all END N;
+
+(* With the length in front. *)
+PROCEDURE V*(size: INTEGER; content: BYTES): BYTES;
+BEGIN RETURN N(LEN(content), size) + content END V;
+
+(* An extension. *)
+PROCEDURE X*(kind: INTEGER; content: BYTES): BYTES;
+BEGIN RETURN N(kind, 2) + V(2, content) END X;
+
+PROCEDURE Zeros*(count: INTEGER): BYTES;
+VAR all: BYTES; block: ARRAY Big OF BYTE;
+BEGIN ASSERT(Managed.Freeze(block, count, all) = Managed.Ok); RETURN all END Zeros;
+
+PROCEDURE Part*(data: BYTES; start, count: INTEGER): BYTES;
+VAR block: ARRAY Big OF BYTE; part: Bytes.Range; all: BYTES;
+BEGIN
+  part.start := start; part.count := count;
+  ASSERT(Managed.CopyFrom(data, part, block, 0) & (Managed.Freeze(block, count, all) = Managed.Ok));
+  RETURN all
+END Part;
+
+PROCEDURE Number(data: BYTES; at, size: INTEGER): INTEGER;
+VAR value, i: INTEGER;
+BEGIN FOR i := 0 TO size - 1 DO value := 256*value + data[at + i] END; RETURN value END Number;
+
+(* The same with one bit of byte i changed. *)
+PROCEDURE Flip*(data: BYTES; i, bit: INTEGER): BYTES;
+BEGIN RETURN Part(data, 0, i) + (Forge.Byte(ORD(BITS(data[i]) / {bit})) + Part(data, i + 1, LEN(data) - i - 1)) END Flip;
+
+(* ---- Keys: section 7 ---- *)
+
+PROCEDURE Size(suite: INTEGER): INTEGER;
+VAR size: INTEGER;
+BEGIN IF suite = 1302H THEN size := 48 ELSE size := 32 END; RETURN size END Size;
+
+PROCEDURE Hash(size: INTEGER; data: BYTES): BYTES;
+VAR a: H256.Digest; b: H384.Digest; all: BYTES;
+BEGIN
+  IF size = 32 THEN H256.HashBytes(data, a); all := BYTES(a) ELSE H384.HashBytes(data, b); all := BYTES(b) END;
+  RETURN all
+END Hash;
+
+PROCEDURE MAC(key, data: BYTES): BYTES;
+VAR a: M256.Tag; b: M384.Tag; ka: M256.Key; kb: M384.Key; block: ARRAY 64 OF BYTE; part: Bytes.Range; all: BYTES;
+BEGIN
+  part.count := LEN(key); ASSERT(Managed.CopyFrom(key, part, block, 0));
+  IF LEN(key) = 32 THEN ASSERT((M256.LoadShortKey(ka, block, part) = M256.Ok) & (M256.SignBytes(ka, data, a) = M256.Ok)); all := BYTES(a)
+  ELSE ASSERT((M384.LoadShortKey(kb, block, part) = M384.Ok) & (M384.SignBytes(kb, data, b) = M384.Ok)); all := BYTES(b) END;
+  RETURN all
+END MAC;
+
+(* HKDF-Expand-Label. One block is always enough here. *)
+PROCEDURE Label*(secret: BYTES; label: STRING; context: BYTES; count: INTEGER): BYTES;
+BEGIN
+  RETURN Part(MAC(secret, N(count, 2) + (V(1, Text.Encode("tls13 " + label)) + (V(1, context) + Forge.Byte(1)))), 0, count)
+END Label;
+
+PROCEDURE Derive(secret: BYTES; label: STRING; messages: BYTES): BYTES;
+VAR size: INTEGER;
+BEGIN size := LEN(secret); RETURN Label(secret, label, Hash(size, messages), size) END Derive;
+
+PROCEDURE Use(VAR way: Way; secret: BYTES);
+BEGIN way.secret := secret; way.count := 0; way.on := TRUE END Use;
+
+(* What Session.Export must give. *)
+PROCEDURE Export*(VAR p: Server; label: STRING; count: INTEGER): BYTES;
+VAR none: BYTES;
+BEGIN
+  RETURN Label(Derive(p.exporter, label, none), "exporter", Hash(LEN(p.exporter), none), count)
+END Export;
+
+(* ---- Records: section 5 ---- *)
+
+PROCEDURE Plain*(kind: INTEGER; content: BYTES): BYTES;
+BEGIN RETURN Forge.Byte(kind) + (N(303H, 2) + V(2, content)) END Plain;
+
+PROCEDURE Cipher(suite: INTEGER; VAR way: Way; VAR block: ARRAY OF BYTE; count: INTEGER; head: BYTES; seal: BOOLEAN): BOOLEAN;
+VAR key: ARRAY 32 OF BYTE; all, part: Bytes.Range; iv: BYTES; i, x: INTEGER; right: BOOLEAN;
+    gk: G.Key; gs: G.State; gn: G.Nonce; gt: G.Tag; ck: C.Key; cs: C.State; cn: C.Nonce; ct: C.Tag; h: ARRAY 5 OF BYTE; whole: Bytes.Range;
+BEGIN
+  whole.count := 5; ASSERT(Managed.CopyFrom(head, whole, h, 0));
+  all.count := 32; IF suite = 1301H THEN all.count := 16 END; part.count := count;
+  ASSERT(Managed.CopyFrom(Label(way.secret, "key", Zeros(0), all.count), all, key, 0)); iv := Label(way.secret, "iv", Zeros(0), 12);
+  FOR i := 0 TO 11 DO
+    x := iv[i]; IF i >= 4 THEN x := ORD(BITS(x) / BITS(ASR(way.count, 8*(11 - i)) MOD 256)) END;
+    gn[i] := x; cn[i] := x
+  END;
+  INC(way.count);
+  IF suite = 1303H THEN
+    ASSERT((C.LoadKey(ck, key) = C.Ok) & (C.Open(cs, ck, cn) = C.Ok) & (C.Associate(cs, h) = C.Ok));
+    IF seal THEN right := C.Encrypt(cs, block, part, ct) = C.Ok; FOR i := 0 TO 15 DO block[count + i] := ct[i] END
+    ELSE FOR i := 0 TO 15 DO ct[i] := block[count + i] END; right := C.Decrypt(cs, block, part, ct) = C.Ok END
+  ELSE
+    ASSERT((G.LoadKeyRange(gk, key, all) = G.Ok) & (G.Open(gs, gk, gn) = G.Ok) & (G.Associate(gs, h) = G.Ok));
+    IF seal THEN right := G.Encrypt(gs, block, part, gt) = G.Ok; FOR i := 0 TO 15 DO block[count + i] := gt[i] END
+    ELSE FOR i := 0 TO 15 DO gt[i] := block[count + i] END; right := G.Decrypt(gs, block, part, gt) = G.Ok END
+  END;
+  RETURN right
+END Cipher;
+
+(* Protect inner, which ends with the kind and the padding. *)
+PROCEDURE SealInner*(VAR p: Server; inner: BYTES): BYTES;
+VAR block: ARRAY Big OF BYTE; part: Bytes.Range; head, all: BYTES;
+BEGIN
+  part.count := LEN(inner); ASSERT(Managed.CopyFrom(inner, part, block, 0));
+  head := Forge.Hex("170303") + N(LEN(inner) + 16, 2);
+  ASSERT(Cipher(p.suite, p.mine, block, LEN(inner), head, TRUE)); ASSERT(Managed.Freeze(block, LEN(inner) + 16, all) = Managed.Ok);
+  RETURN head + all
+END SealInner;
+
+(* A record with whatever protection is due. *)
+PROCEDURE Record*(VAR p: Server; kind: INTEGER; content: BYTES): BYTES;
+VAR all: BYTES;
+BEGIN
+  IF p.mine.on THEN all := SealInner(p, content + (Forge.Byte(kind) + Zeros(p.padding))) ELSE all := Plain(kind, content) END;
+  RETURN all
+END Record;
+
+(* ---- What the client sends ---- *)
+
+(* The content of an extension in a list. FALSE if it is not there. It must not be there twice. *)
+PROCEDURE Find(list: BYTES; kind: INTEGER; VAR content: BYTES): BOOLEAN;
+VAR at, size: INTEGER; found: BOOLEAN;
+BEGIN
+  at := 0; found := FALSE;
+  WHILE at < LEN(list) DO
+    size := Number(list, at + 2, 2);
+    IF Number(list, at, 2) = kind THEN ASSERT(~found); found := TRUE; content := Part(list, at + 4, size) END;
+    INC(at, 4 + size)
+  END;
+  ASSERT(at = LEN(list));
+  RETURN found
+END Find;
+
+(* list without the extension. *)
+PROCEDURE Without(list: BYTES; kind: INTEGER): BYTES;
+VAR at, size: INTEGER; all: BYTES;
+BEGIN
+  at := 0;
+  WHILE at < LEN(list) DO
+    size := 4 + Number(list, at + 2, 2); IF Number(list, at, 2) # kind THEN all := all + Part(list, at, size) END; INC(at, size)
+  END;
+  RETURN all
+END Without;
+
+(* message is a whole ClientHello. It must be exactly what this client is meant to send. *)
+PROCEDURE TakeHello(VAR p: Server; message: BYTES);
+VAR list, content, before: BYTES;
+BEGIN
+  ASSERT((message[0] = 1) & (Part(message, 4, 2) = Forge.Hex("0303")) & (message[38] = 32));
+  p.session := Part(message, 39, 32);
+  ASSERT(Part(message, 71, 10) = Forge.Hex("00061303130113020100")); ASSERT(Number(message, 81, 2) = LEN(message) - 83);
+  list := Part(message, 83, LEN(message) - 83);
+  ASSERT(Find(list, 43, content)); ASSERT(content = Forge.Hex("020304"));
+  ASSERT(Find(list, 10, content)); ASSERT(content = Forge.Hex("000611EC001D0017"));
+  ASSERT(Find(list, 13, content)); ASSERT(content = Forge.Hex("000C080704030503080408050806"));
+  ASSERT(Find(list, 50, content)); ASSERT(content = Forge.Hex("0012080704030503080408050806040105010601"));
+  ASSERT(Find(list, 51, content)); 
+  IF (p.hellos > 0) & (p.retryGroup = 17H) THEN p.share := Part(content, 6, 65); ASSERT(content = Forge.Hex("004500170041") + p.share)
+  ELSE
+    (* Two shares: draft-ietf-tls-ecdhe-mlkem puts ML-KEM first, then X25519. *)
+    p.both := Part(content, 6, 1216); p.share := Part(content, 1226, 32);
+    ASSERT(content = Forge.Hex("04E811EC04C0") + (p.both + (Forge.Hex("001D0020") + p.share))); ASSERT(Part(p.both, 1184, 32) # p.share)
+  END;
+  p.host := Zeros(0); IF Find(list, 0, content) THEN p.host := Part(content, 5, LEN(content) - 5); ASSERT(content = V(2, Forge.Byte(0) + V(2, p.host))) END;
+  p.protocols := Zeros(0); IF Find(list, 16, content) THEN p.protocols := content END;
+  p.cookieBack := Zeros(0); IF Find(list, 44, content) THEN p.cookieBack := content END;
+  IF p.hellos > 0 THEN
+    (* Section 4.1.2: nothing else may differ from the first one. Its share stays too, unless another group was asked for. *)
+    before := Part(p.first, 83, LEN(p.first) - 83); list := Without(list, 44);
+    IF p.retryGroup # 0 THEN before := Without(before, 51); list := Without(list, 51) END;
+    ASSERT((Part(message, 4, 77) = Part(p.first, 4, 77)) & (list = before))
+  ELSE p.first := message END;
+  p.hello := message; INC(p.hellos); p.log := p.log + message
+END TakeHello;
+
+PROCEDURE TakeMessages(VAR p: Server);
+VAR size: INTEGER; message: BYTES; next: Way;
+BEGIN
+  WHILE (LEN(p.messages) >= 4) & (LEN(p.messages) >= 4 + Number(p.messages, 1, 3)) DO
+    size := 4 + Number(p.messages, 1, 3); message := Part(p.messages, 0, size);
+    p.messages := Part(p.messages, size, LEN(p.messages) - size);
+    IF ~p.theirs.on THEN TakeHello(p, message)
+    ELSIF p.finished THEN
+      ASSERT((message = Forge.Hex("1800000100")) & (LEN(p.messages) = 0)); INC(p.updates);
+      Use(p.theirs, Label(p.theirs.secret, "traffic upd", Zeros(0), LEN(p.theirs.secret)))
+    ELSIF message[0] = 11 THEN ASSERT(p.asked & ~p.empty & (message = Forge.Hex("0B00000400000000"))); p.empty := TRUE; p.log := p.log + message
+    ELSE
+      ASSERT(p.asked = p.empty);
+      ASSERT(message = Forge.Byte(20) + V(3, MAC(Label(p.theirs.secret, "finished", Zeros(0), LEN(p.theirs.secret)), Hash(LEN(p.theirs.secret), p.log))));
+      ASSERT(LEN(p.messages) = 0); p.finished := TRUE; next := p.theirsNext; p.theirs := next
+    END
+  END
+END TakeMessages;
+
+(* Take bytes from the client, and check every one of them. *)
+PROCEDURE Take*(VAR p: Server; data: BYTES);
+VAR size, kind, last: INTEGER; content: BYTES; block: ARRAY Big OF BYTE; part: Bytes.Range;
+BEGIN
+  p.wire := p.wire + data;
+  WHILE LEN(p.wire) > 0 DO
+    size := Number(p.wire, 3, 2); ASSERT((LEN(p.wire) >= 5 + size) & (size > 0) & (Number(p.wire, 1, 2) = 303H)); ASSERT(p.alert = None);
+    kind := p.wire[0]; content := Part(p.wire, 5, size);
+    IF kind = 23 THEN
+      ASSERT(p.theirs.on & (size <= 16384 + 256)); part.count := size; ASSERT(Managed.CopyFrom(content, part, block, 0));
+      ASSERT(Cipher(p.suite, p.theirs, block, size - 16, Part(p.wire, 0, 5), FALSE));
+      last := size - 17; WHILE block[last] = 0 DO DEC(last) END;
+      kind := block[last]; ASSERT(Managed.Freeze(block, last, content) = Managed.Ok); ASSERT(last <= 16384)
+    ELSE p.plain := kind = 21; ASSERT(~p.theirs.on OR (kind = 20) OR (kind = 21)) END;
+    p.wire := Part(p.wire, 5 + size, LEN(p.wire) - 5 - size);
+    ASSERT(~p.closed OR (kind = 21));
+    IF kind = 22 THEN p.messages := p.messages + content; TakeMessages(p)
+    ELSIF kind = 20 THEN ASSERT((content = Forge.Hex("01")) & (p.switches = 0)); INC(p.switches)
+    ELSIF kind = 21 THEN
+      ASSERT(LEN(content) = 2);
+      IF content[1] = 0 THEN ASSERT(content[0] = 1); p.closed := TRUE ELSE ASSERT(content[0] = 2); p.alert := content[1] END
+    ELSE ASSERT((kind = 23) & p.finished); p.said := p.said + content END
+  END
+END Take;
+
+(* ---- What the server sends ---- *)
+
+(* One certificate in the message. *)
+PROCEDURE Entry*(der: BYTES): BYTES;
+BEGIN RETURN V(3, der) + N(0, 2) END Entry;
+
+(* From now on certificates are valid in this time and not in 2026. *)
+PROCEDURE Begin*(first, last: INTEGER);
+BEGIN from := first; until := last END Begin;
+
+PROCEDURE Defaults*(VAR p: Server);
+VAR new: Server; s: Forge.Spec; key: X25519.PrivateKey; seed: ARRAY 32 OF BYTE; public: X25519.PublicKey;
+BEGIN
+  p := new; p.version := 303H; p.selected := 304H; p.suite := 1303H; p.group := 1DH; p.alert := None; p.key := 1; p.scheme := 807H;
+  p.context := "TLS 1.3, server CertificateVerify"; p.random := Forge.Hex("0102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F20");
+  seed[0] := 77; ASSERT((X25519.ImportPrivate(seed, key) = X25519.Ok) & (X25519.PublicOf(key, public) = X25519.Ok) & (X25519.ExportPublic(public, p.public) = X25519.Ok));
+  Forge.Leaf(s); IF until > 0 THEN s.from := from; s.until := until END; p.chain := Entry(Forge.Issue(s)); p.data := Text.Encode("data"); p.kind := 23; p.at := 7; p.chunk := Big; p.warning := Forge.Hex("0228")
+END Defaults;
+
+PROCEDURE Hello(VAR p: Server; retry: BOOLEAN): BYTES;
+VAR all, session, random: BYTES;
+BEGIN
+  session := p.session; IF p.otherSession THEN session := Flip(session, 31, 0) END;
+  random := p.random; IF retry THEN random := Forge.Hex("CF21AD74E59A6111BE1D8C021E65B891C2A211167ABB8C5E079E09E2C8A8339C") END;
+  IF ~p.noVersion THEN all := X(43, N(p.selected, 2)) END;
+  IF retry THEN
+    IF p.retryGroup # 0 THEN all := all + X(51, N(p.retryGroup, 2)) END;
+    IF LEN(p.cookie) > 0 THEN all := all + X(44, V(2, p.cookie)) END
+  ELSIF ~p.noShare THEN all := all + X(51, N(p.group, 2) + V(2, p.public)) END;
+  RETURN N(p.version, 2) + (random + (V(1, session) + (N(p.suite, 2) + (N(p.compression, 1) + V(2, all + p.more)))))
+END Hello;
+
+(* Answer with P-256 from now on. *)
+PROCEDURE UseP256*(VAR p: Server);
+VAR scalar: ECDH.PrivateKey; seed: ARRAY 32 OF BYTE; point: ECDH.PublicKey;
+BEGIN
+  seed[0] := 77; ASSERT((ECDH.ImportPrivate(seed, scalar) = ECDH.Ok) & (ECDH.PublicOf(scalar, point) = ECDH.Ok) & (ECDH.ExportPublic(point, p.public) = ECDH.Ok));
+  p.group := 17H
+END UseP256;
+
+(* Answer with X25519MLKEM768 from now on. *)
+PROCEDURE UseHybrid*(VAR p: Server);
+BEGIN p.group := Hybrid END UseHybrid;
+
+(* The share and the secret of the hybrid group. It is put together here from its two halves, ML-KEM first in both. *)
+PROCEDURE Encapsulate(VAR p: Server);
+VAR lattice: MLKEM768.PublicKey; first: MLKEM768.Secret; key: X25519.PrivateKey; seed: ARRAY 32 OF BYTE; public: X25519.PublicKey;
+    second: X25519.Secret; sealed, mine: BYTES;
+BEGIN
+  seed[0] := 77; ASSERT((X25519.ImportPrivate(seed, key) = X25519.Ok) & (X25519.PublicOf(key, public) = X25519.Ok) & (X25519.ExportPublic(public, mine) = X25519.Ok));
+  ASSERT((X25519.ImportPublic(Part(p.both, 1184, 32), public) = X25519.Ok) & (X25519.Agree(key, public, second) = X25519.Ok));
+  ASSERT((MLKEM768.ImportPublic(Part(p.both, 0, 1184), lattice) = MLKEM768.Ok) & (MLKEM768.Encapsulate(lattice, first, sealed) = MLKEM768.Ok));
+  p.secret := BYTES(first) + BYTES(second);
+  IF p.wrongShare = Short THEN p.public := sealed + Part(mine, 0, 31)
+  ELSIF p.wrongShare = Long THEN p.public := sealed + (mine + Zeros(1))
+  ELSIF p.wrongShare = ZeroCurve THEN p.public := sealed + Zeros(32)
+  ELSIF p.wrongShare = Swapped THEN p.public := mine + sealed
+  ELSIF p.wrongShare = CurveAlone THEN p.public := mine
+  ELSE p.public := sealed + mine END
+END Encapsulate;
+
+PROCEDURE Agree(VAR p: Server);
+VAR key: X25519.PrivateKey; seed: ARRAY 32 OF BYTE; public: X25519.PublicKey; secret: X25519.Secret; early, none, shared: BYTES; size: INTEGER;
+    scalar: ECDH.PrivateKey; point: ECDH.PublicKey; x: ECDH.Secret256;
+BEGIN
+  size := Size(p.suite); seed[0] := 77;
+  IF p.group = Hybrid THEN shared := p.secret
+  ELSIF LEN(p.share) = 65 THEN
+    ASSERT((ECDH.ImportPrivate(seed, scalar) = ECDH.Ok) & (ECDH.ImportPublic(p.share, point) = ECDH.Ok) & (ECDH.Agree(scalar, point, x) = ECDH.Ok)); shared := BYTES(x)
+  ELSE
+    ASSERT((X25519.ImportPrivate(seed, key) = X25519.Ok) & (X25519.ImportPublic(p.share, public) = X25519.Ok));
+    ASSERT(X25519.Agree(key, public, secret) = X25519.Ok); shared := BYTES(secret)
+  END;
+  p.secret := shared; early := MAC(Zeros(size), Zeros(size)); p.handshake := MAC(Derive(early, "derived", none), shared);
+  Use(p.theirs, Derive(p.handshake, "c hs traffic", p.log)); Use(p.mineNext, Derive(p.handshake, "s hs traffic", p.log));
+  p.master := MAC(Derive(p.handshake, "derived", none), Zeros(size))
+END Agree;
+
+(* The message for a letter, and all that follows from it. turn is set if the keys change behind it. *)
+PROCEDURE Message(VAR p: Server; letter: CHAR): BYTES;
+VAR body, signed, signature, all: BYTES; kind, size, i: INTEGER; key: Ed25519.PrivateKey;
+BEGIN
+  i := ORD(letter) - ORD("A"); size := LEN(p.handshake);
+  IF letter = "H" THEN kind := 2; IF p.group = Hybrid THEN Encapsulate(p) END; body := Hello(p, FALSE)
+  ELSIF letter = "Q" THEN kind := 2; body := Hello(p, TRUE)
+  ELSIF letter = "E" THEN kind := 8; IF LEN(p.protocol) > 0 THEN body := X(16, V(2, V(1, p.protocol))) END; body := V(2, body)
+  ELSIF letter = "R" THEN kind := 13; body := V(1, Zeros(0)) + V(2, X(13, V(2, Forge.Hex("0807")))); p.asked := TRUE
+  ELSIF letter = "C" THEN kind := 11; body := V(1, Zeros(0)) + V(3, p.chain)
+  ELSIF letter = "V" THEN kind := 15;
+    signed := (Text.Encode("                                                                ") + Text.Encode(p.context)) + (Forge.Byte(0) + Hash(size, p.log));
+    Forge.KeyOf(p.key, key); ASSERT(Ed25519.SignBytes(key, signed, signature) = Ed25519.Ok);
+    body := N(p.scheme, 2) + V(2, signature)
+  ELSIF letter = "F" THEN kind := 20; IF size = 0 THEN body := Zeros(32) ELSE body := MAC(Label(p.mine.secret, "finished", Zeros(0), size), Hash(size, p.log)) END
+  ELSIF letter = "K" THEN kind := 99; body := Forge.Hex("00")
+  ELSIF letter = "T" THEN kind := 4; body := N(7200, 4) + (N(1, 4) + (V(1, Forge.Hex("00")) + (V(2, Text.Encode("ticket")) + V(2, Zeros(0)))))
+  ELSE ASSERT((letter = "U") OR (letter = "W")); kind := 24; body := Forge.Byte(ORD(letter = "W")) END;
+  IF p.given[i] THEN body := p.body[i] END;
+  IF letter = p.flip THEN body := Flip(body, p.at, p.at MOD 8) END;
+  IF letter = p.cut THEN body := Part(body, 0, p.at) END;
+  all := Forge.Byte(kind) + V(3, body + p.tail[i]);
+  IF letter = "Q" THEN p.log := (Forge.Byte(254) + V(3, Hash(Size(p.suite), p.log))) + all
+  ELSIF (kind < 24) & (kind # 4) THEN p.log := p.log + all END;
+  IF letter = "H" THEN IF ~p.theirs.on THEN Agree(p); p.turn := TRUE END
+  ELSIF (letter = "F") & (size > 0) THEN
+    Use(p.theirsNext, Derive(p.master, "c ap traffic", p.log)); Use(p.mineNext, Derive(p.master, "s ap traffic", p.log));
+    p.exporter := Derive(p.master, "exp master", p.log); p.turn := TRUE
+  ELSIF (kind = 24) & p.mine.on THEN Use(p.mineNext, Label(p.mine.secret, "traffic upd", Zeros(0), LEN(p.mine.secret))); p.turn := TRUE END;
+  RETURN all
+END Message;
+
+(* Messages as records, and the change of keys behind them. *)
+PROCEDURE Records(VAR p: Server; messages: BYTES): BYTES;
+VAR all: BYTES; at, count, most: INTEGER; next: Way;
+BEGIN
+  at := 0; most := p.piece; IF most = 0 THEN most := 16384 END;
+  WHILE at < LEN(messages) DO
+    count := LEN(messages) - at; IF count > most THEN count := most END;
+    all := all + Record(p, 22, Part(messages, at, count)); INC(at, count)
+  END;
+  IF p.turn THEN next := p.mineNext; p.mine := next; p.turn := FALSE END;
+  RETURN all
+END Records;
+
+PROCEDURE Make*(VAR p: Server; letter: CHAR): BYTES;
+VAR all: BYTES;
+BEGIN
+  IF letter = "(" THEN p.merging := TRUE; p.merged := all
+  ELSIF letter = ")" THEN p.merging := FALSE; all := Records(p, p.merged)
+  ELSIF letter = "S" THEN all := Plain(20, Forge.Hex("01"))
+  ELSIF letter = "D" THEN all := Record(p, 23, p.data)
+  ELSIF letter = "e" THEN all := Record(p, 23, all)
+  ELSIF letter = "N" THEN all := Record(p, 21, Forge.Hex("0100"))
+  ELSIF letter = "X" THEN all := Record(p, 21, Forge.Hex("015A"))
+  ELSIF letter = "A" THEN all := Record(p, 21, p.warning)
+  ELSIF letter = "P" THEN all := p.raw
+  ELSIF letter = "Z" THEN all := Record(p, p.kind, p.raw)
+  ELSIF p.merging THEN p.merged := p.merged + Message(p, letter)
+  ELSE all := Records(p, Message(p, letter)) END;
+  RETURN all
+END Make;
+
+(* ---- Both together ---- *)
+
+(* Take all that the client has to say. *)
+PROCEDURE Listen*(VAR p: Server; VAR s: Session.Session);
+VAR block: ARRAY 5000 OF BYTE; n: INTEGER; part: BYTES;
+BEGIN
+  REPEAT
+    ASSERT(Session.Drain(s, block, 0, LEN(block), n) = Session.Ok); ASSERT(Managed.Freeze(block, n, part) = Managed.Ok);
+    IF n > 0 THEN p.wire := p.wire + part END
+  UNTIL n = 0;
+  ASSERT(~Session.Sending(s)); part := p.wire; p.wire := Zeros(0); Take(p, part); ASSERT(LEN(p.messages) = 0)
+END Listen;
+
+(* Read what is there. The status after it. *)
+PROCEDURE Read*(VAR p: Server; VAR s: Session.Session): INTEGER;
+VAR block: ARRAY 5000 OF BYTE; n, status: INTEGER; part: BYTES;
+BEGIN
+  REPEAT
+    status := Session.ReadSome(s, block, 0, LEN(block), n); ASSERT((n = 0) # (status = Session.Ok));
+    IF n > 0 THEN ASSERT(Managed.Freeze(block, n, part) = Managed.Ok); p.got := p.got + part END
+  UNTIL n = 0;
+  RETURN status
+END Read;
+
+(* Give the client these bytes, p.chunk at a time. *)
+PROCEDURE Feed*(VAR p: Server; VAR s: Session.Session; data: BYTES);
+VAR block: ARRAY Big OF BYTE; part: Bytes.Range; at, count, n, status: INTEGER;
+BEGIN
+  ASSERT(LEN(data) <= Big); part.count := LEN(data); ASSERT(Managed.CopyFrom(data, part, block, 0)); at := 0; status := Session.Ok;
+  WHILE (at < LEN(data)) & (status = Session.Ok) DO
+    count := LEN(data) - at; IF count > p.chunk THEN count := p.chunk END;
+    status := Session.Supply(s, block, at, count, n); ASSERT((n >= 0) & (n <= count)); INC(at, n);
+    IF n < count THEN status := Read(p, s); IF status = Session.Again THEN status := Session.Ok END END
+  END
+END Feed;
+
+(* Run the script, and return how reading ends. Every answer of the client is checked on the way. *)
+PROCEDURE Play*(VAR p: Server; VAR s: Session.Session; script: STRING): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  Listen(p, s); i := 0; status := Session.Again;
+  WHILE (i < LEN(script)) & (status = Session.Again) DO
+    Feed(p, s, Make(p, script[i])); status := Read(p, s); Listen(p, s); INC(i)
+  END;
+  RETURN status
+END Play;
+END Peer.

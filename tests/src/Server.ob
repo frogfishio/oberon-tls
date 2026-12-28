@@ -1,0 +1,76 @@
+MODULE Server;
+
+(* Starts `openssl s_server` on this machine for tests. The program is the first argument. Files are written to the current folder. *)
+IMPORT Certificates := TLS.Certificates, Judge, TCP := Net.TCP, IP := Net.IP, E := Host.Events, NS := Net.Status, Children := Process.Children, IO, IO.Console, IO.Files, Process, Text, Text.UTF8;
+
+VAR program: STRING;
+
+PROCEDURE Say*(text: STRING); BEGIN ASSERT(Console.PrintLine(text) = IO.Ok) END Say;
+
+PROCEDURE Save*(path, value: STRING);
+VAR report: Files.Report;
+BEGIN ASSERT(Files.WriteText(path, value, report) = IO.Ok) END Save;
+
+PROCEDURE Load*(path: STRING): STRING;
+VAR data: BYTES; text: STRING; i: INTEGER; report: Files.Report;
+BEGIN
+  ASSERT(Files.ReadAll(path, 3000000, data, report) = IO.Ok);
+  IF Text.Decode(data, text, i) # UTF8.Ok THEN text := "" END;
+  RETURN text
+END Load;
+
+PROCEDURE Do*(command: STRING);
+BEGIN IF Judge.Run(program + (" " + (command + " >said.txt 2>&1"))) # 0 THEN Say(command + ("\n" + Load("said.txt"))); ASSERT(FALSE) END
+END Do;
+
+(* Does this program know the key agreement? OpenSSL has ML-KEM since 3.5. *)
+PROCEDURE Knows*(group: STRING): BOOLEAN;
+BEGIN Do("list -kem-algorithms"); RETURN Text.Contains(Load("said.txt"), group) END Knows;
+
+PROCEDURE Leaf*(name, kind: STRING);
+BEGIN
+  Do("genpkey -out " + (name + (".key -algorithm " + kind)));
+  Do("req -new -key " + (name + ".key -out request.pem -subj /CN=Server"));
+  Do("x509 -req -in request.pem -out " + (name + ".pem -extfile extensions.txt -days 30 -CA root.pem -CAkey root.key"))
+END Leaf;
+
+PROCEDURE Prepare*(VAR roots: Certificates.List);
+VAR errorAt: INTEGER;
+BEGIN
+  IF Process.Argument(0, program) # Process.Ok THEN program := "openssl" END;
+  Save("extensions.txt", "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:www.example.org,IP:127.0.0.1\n");
+  Do("genpkey -out root.key -algorithm ed25519");
+  Do("req -x509 -key root.key -out root.pem -days 30 -subj /CN=Root -addext keyUsage=critical,keyCertSign,cRLSign");
+  Leaf("ed25519", "ed25519"); Leaf("p256", "EC -pkeyopt ec_paramgen_curve:P-256"); Leaf("p384", "EC -pkeyopt ec_paramgen_curve:P-384");
+  Leaf("rsa", "RSA -pkeyopt rsa_keygen_bits:2048"); Leaf("p521", "EC -pkeyopt ec_paramgen_curve:P-521");
+  ASSERT(Certificates.LoadFile("root.pem", roots, errorAt) = Certificates.Ok)
+END Prepare;
+
+PROCEDURE Local*(port: INTEGER; VAR end: IP.Endpoint);
+BEGIN ASSERT(IP.ParseEndpoint("127.0.0.1:" + Text.FromInt(port), end)); END Local;
+
+(* A port that nobody uses at the moment. *)
+PROCEDURE FreePort*(): INTEGER;
+VAR listener: TCP.Listener; end: IP.Endpoint; port, ignored: INTEGER;
+BEGIN
+  Local(0, end); ASSERT((TCP.Listen(listener, end, 1) = IO.Ok) & (TCP.Port(listener, port) = IO.Ok)); ignored := TCP.CloseListener(listener);
+  RETURN port
+END FreePort;
+
+PROCEDURE Pause*(ms: INTEGER);
+VAR events: E.Handle; key, flags, ignored: INTEGER;
+BEGIN ASSERT(NS.FromHost(E.Create(events)) = IO.Ok); ignored := E.Wait(events, ms, key, flags); ignored := E.Close(events) END Pause;
+
+(* One connection to a server with this key, which hears what the command before prints. port is a new one. *)
+PROCEDURE Start*(VAR server: Children.Child; key, flags, before: STRING; VAR port: INTEGER);
+VAR args: ARRAY 2 OF STRING; feed: STRING;
+BEGIN
+  port := FreePort(); feed := before; IF feed = "" THEN feed := "sleep 3" END;
+  args[0] := "-c"; args[1] := "(" + (feed + (") | " + (program + (" s_server -accept 127.0.0.1:" + (Text.FromInt(port) + (" -naccept 1 -cert " + (key + (".pem -key " + (key + (".key " + (flags + " >server.txt 2>&1")))))))))));
+  ASSERT(Children.Start(server, "/bin/sh", args, 2) = Children.Ok)
+END Start;
+
+PROCEDURE Wait*(VAR server: Children.Child);
+VAR status: INTEGER; outcome: Children.Outcome;
+BEGIN REPEAT status := Children.Wait(server, 60000, outcome) UNTIL status # Children.Pending; ASSERT(status = Children.Ok) END Wait;
+END Server.

@@ -1,0 +1,77 @@
+MODULE TLS.Internal.Wire;
+
+(* Private to this package. Numbers and vectors as the messages of TLS hold them: numbers with the highest
+   byte first, vectors with their length in front. *)
+IMPORT Bytes, Managed := Bytes.Managed;
+
+CONST MaxWriter* = 12288;   (* LIMITS.md#room-for-the-first-message *)
+
+TYPE Writer* = RECORD used*: INTEGER; data*: ARRAY MaxWriter OF BYTE END;
+
+(* Take a number of size bytes from the front of rest. *)
+PROCEDURE Take*(data: BYTES; VAR rest: Bytes.Range; size: INTEGER; VAR value: INTEGER): BOOLEAN;
+VAR i: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := rest.count >= size; value := 0;
+  IF ok THEN
+    FOR i := 0 TO size - 1 DO value := value*256 + data[rest.start + i] END;
+    INC(rest.start, size); DEC(rest.count, size)
+  END;
+  RETURN ok
+END Take;
+
+(* Take count bytes from the front of rest. *)
+PROCEDURE Part*(VAR rest: Bytes.Range; count: INTEGER; VAR part: Bytes.Range): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := rest.count >= count;
+  IF ok THEN part.start := rest.start; part.count := count; INC(rest.start, count); DEC(rest.count, count) END;
+  RETURN ok
+END Part;
+
+(* Take a vector whose length has size bytes. *)
+PROCEDURE Vector*(data: BYTES; VAR rest: Bytes.Range; size: INTEGER; VAR part: Bytes.Range): BOOLEAN;
+VAR count: INTEGER;
+BEGIN RETURN Take(data, rest, size, count) & Part(rest, count, part) END Vector;
+
+PROCEDURE Copy*(data: BYTES; part: Bytes.Range): BYTES;
+VAR block: ARRAY 4096 OF BYTE; piece: Bytes.Range; out, some: BYTES; done: INTEGER;   (* LIMITS.md#pieces-of-work *)
+BEGIN
+  done := 0;
+  WHILE done < part.count DO
+    piece.start := part.start + done; piece.count := part.count - done;
+    IF piece.count > LEN(block) THEN piece.count := LEN(block) END;
+    ASSERT(Managed.CopyFrom(data, piece, block, 0) & (Managed.Freeze(block, piece.count, some) = Managed.Ok));
+    out := out + some; INC(done, piece.count)
+  END;
+  RETURN out
+END Copy;
+
+(* All of these stop the program when the writer is full. The limits on what goes in make sure that it never is. *)
+PROCEDURE Put*(VAR w: Writer; value, size: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  FOR i := size - 1 TO 0 BY -1 DO w.data[w.used] := ASR(value, 8*i) MOD 256; INC(w.used) END
+END Put;
+
+PROCEDURE PutArray*(VAR w: Writer; data: ARRAY OF BYTE);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(data) - 1 DO w.data[w.used + i] := data[i] END; INC(w.used, LEN(data))
+END PutArray;
+
+PROCEDURE PutBytes*(VAR w: Writer; data: BYTES);
+VAR all: Bytes.Range;
+BEGIN
+  all.start := 0; all.count := LEN(data);
+  IF all.count > 0 THEN ASSERT(Managed.CopyFrom(data, all, w.data, w.used)); INC(w.used, all.count) END
+END PutBytes;
+
+(* Begin leaves room for a length of size bytes, and End writes it. *)
+PROCEDURE Begin*(VAR w: Writer; size: INTEGER): INTEGER;
+VAR at: INTEGER;
+BEGIN at := w.used; Put(w, 0, size); RETURN at END Begin;
+
+PROCEDURE End*(VAR w: Writer; at, size: INTEGER);
+VAR used: INTEGER;
+BEGIN used := w.used; w.used := at; Put(w, used - at - size, size); w.used := used END End;
+END TLS.Internal.Wire.

@@ -1,0 +1,253 @@
+MODULE TLS.Internal.Messages;
+
+(* Private to this package. The messages of the handshake: RFC 8446, section 4. The procedures that read take a
+   whole message with its head of four bytes, and return 0 or the alert that a wrong one deserves. They keep to
+   what the message itself must be; whether it may come now is up to TLS.Session. *)
+IMPORT Bytes, W := TLS.Internal.Wire, G := TLS.Internal.Groups, R := TLS.Internal.Records;
+
+CONST
+  (* Kinds of message. *)
+  ClientHello* = 1; ServerHello* = 2; Ticket* = 4; Extensions* = 8; Certificate* = 11; Request* = 13; Verify* = 15;
+  Finished* = 20; KeyUpdate* = 24;
+
+  (* Alerts. *)
+  CloseNotify* = 0; UnexpectedMessage* = 10; BadRecord* = 20; RecordOverflow* = 22; HandshakeFailure* = 40;
+  BadCertificate* = 42; UnsupportedCertificate* = 43; CertificateExpired* = 45; IllegalParameter* = 47; UnknownAuthority* = 48;
+  DecodeError* = 50; DecryptError* = 51; ProtocolVersion* = 70; InsufficientSecurity* = 71; InternalError* = 80;
+  UserCanceled* = 90; MissingExtension* = 109; UnsupportedExtension* = 110; NoProtocol* = 120;
+
+  (* Extensions. *)
+  ServerName = 0; SupportedGroups = 10; SignatureAlgorithms = 13; Protocols = 16; SupportedVersions = 43; Cookie = 44;
+  CertificateAlgorithms = 50; KeyShare = 51;
+
+  (* How the server signs, as offered. *)
+  ECDSA256* = 0403H; ECDSA384* = 0503H; PSS256* = 0804H; PSS384* = 0805H; PSS512* = 0806H; EdDSA* = 0807H;
+
+  RetryMark = "CF21AD74E59A6111BE1D8C021E65B891C2A211167ABB8C5E079E09E2C8A8339C";   (* SHA-256 of "HelloRetryRequest" *)
+  OlderMark = "DOWNGRD";
+
+  MaxCookie* = 8192;   (* LIMITS.md#a-cookie *)
+  MaxProtocols* = 1024;   (* LIMITS.md#names-of-protocols *)
+
+TYPE
+  Random* = ARRAY 32 OF BYTE;   (* LIMITS.md#fixed-by-the-standard *)
+
+  (* What the client says of itself. *)
+  Offer* = RECORD
+    random*, session*: Random;
+    host*: BYTES;                         (* empty: say no name *)
+    protocols*: BYTES;                    (* each with its length in front; empty: say none *)
+    cookie*: BYTES                        (* what a HelloRetryRequest gave *)
+  END;
+
+  Hello* = RECORD
+    retry*: BOOLEAN;                      (* it is a HelloRetryRequest *)
+    old*, marked*: BOOLEAN;               (* an older version, and with the mark of a server that knows this one *)
+    suite*, group*: INTEGER;              (* group is 0 if a retry does not name one *)
+    share*, cookie*: Bytes.Range
+  END;
+
+(* ---- ClientHello ---- *)
+
+PROCEDURE PutClientHello*(VAR w: W.Writer; offer: Offer; shares: G.Keys);
+VAR all, outer, inner, name, share, i: INTEGER;
+BEGIN
+  w.used := 0; W.Put(w, ClientHello, 1); all := W.Begin(w, 3);
+  W.Put(w, 0303H, 2); W.PutArray(w, offer.random);
+  W.Put(w, 32, 1); W.PutArray(w, offer.session);
+  (* ChaCha20 first: without hardware for AES it is the faster one. *)
+  outer := W.Begin(w, 2); W.Put(w, R.ChaCha, 2); W.Put(w, R.AES128, 2); W.Put(w, R.AES256, 2); W.End(w, outer, 2);
+  W.Put(w, 0100H, 2);
+  outer := W.Begin(w, 2);
+  IF LEN(offer.host) > 0 THEN
+    W.Put(w, ServerName, 2); inner := W.Begin(w, 2); name := W.Begin(w, 2);
+    W.Put(w, 0, 1); W.Put(w, LEN(offer.host), 2); W.PutBytes(w, offer.host); W.End(w, name, 2); W.End(w, inner, 2)
+  END;
+  W.Put(w, SupportedVersions, 2); W.Put(w, 3, 2); W.Put(w, 2, 1); W.Put(w, 0304H, 2);
+  W.Put(w, SupportedGroups, 2); W.Put(w, 2*G.Count + 2, 2); W.Put(w, 2*G.Count, 2);
+  FOR i := 0 TO G.Count - 1 DO W.Put(w, G.Offered(i), 2) END;
+  W.Put(w, SignatureAlgorithms, 2); inner := W.Begin(w, 2); name := W.Begin(w, 2);
+  W.Put(w, EdDSA, 2); W.Put(w, ECDSA256, 2); W.Put(w, ECDSA384, 2); W.Put(w, PSS256, 2); W.Put(w, PSS384, 2); W.Put(w, PSS512, 2);
+  W.End(w, name, 2); W.End(w, inner, 2);
+  (* In certificates also PKCS #1 with SHA-256, SHA-384 and SHA-512. *)
+  W.Put(w, CertificateAlgorithms, 2); inner := W.Begin(w, 2); name := W.Begin(w, 2);
+  W.Put(w, EdDSA, 2); W.Put(w, ECDSA256, 2); W.Put(w, ECDSA384, 2); W.Put(w, PSS256, 2); W.Put(w, PSS384, 2); W.Put(w, PSS512, 2);
+  W.Put(w, 0401H, 2); W.Put(w, 0501H, 2); W.Put(w, 0601H, 2);
+  W.End(w, name, 2); W.End(w, inner, 2);
+  W.Put(w, KeyShare, 2); inner := W.Begin(w, 2); name := W.Begin(w, 2);
+  FOR i := 0 TO G.Count - 1 DO
+    IF G.Has(shares, G.Offered(i)) THEN
+      W.Put(w, G.Offered(i), 2); share := W.Begin(w, 2); G.PutPublic(shares, G.Offered(i), w); W.End(w, share, 2)
+    END
+  END;
+  W.End(w, name, 2); W.End(w, inner, 2);
+  IF LEN(offer.protocols) > 0 THEN
+    W.Put(w, Protocols, 2); W.Put(w, LEN(offer.protocols) + 2, 2); W.Put(w, LEN(offer.protocols), 2); W.PutBytes(w, offer.protocols)
+  END;
+  IF LEN(offer.cookie) > 0 THEN
+    W.Put(w, Cookie, 2); W.Put(w, LEN(offer.cookie) + 2, 2); W.Put(w, LEN(offer.cookie), 2); W.PutBytes(w, offer.cookie)
+  END;
+  W.End(w, outer, 2); W.End(w, all, 3)
+END PutClientHello;
+
+(* ---- ServerHello ---- *)
+
+PROCEDURE Body(data: BYTES; VAR rest: Bytes.Range);
+BEGIN rest.start := 4; rest.count := LEN(data) - 4 END Body;   (* LIMITS.md#fixed-by-the-standard *)
+
+PROCEDURE Same(data: BYTES; part: Bytes.Range; other: ARRAY OF BYTE): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  i := 0;
+  IF part.count = LEN(other) THEN WHILE (i < part.count) & (data[part.start + i] = other[i]) DO INC(i) END END;
+  RETURN (i = part.count) & (part.count = LEN(other))
+END Same;
+
+PROCEDURE Digit(c: CHAR): INTEGER;
+VAR digit: INTEGER;
+BEGIN IF c <= "9" THEN digit := ORD(c) - 48 ELSE digit := ORD(c) - 55 END; RETURN digit END Digit;
+
+PROCEDURE IsRetry(data: BYTES; random: Bytes.Range): BOOLEAN;
+VAR i: INTEGER; same: BOOLEAN;
+BEGIN
+  i := 0; same := TRUE;
+  WHILE same & (i < 32) DO same := data[random.start + i] = 16*Digit(RetryMark[2*i]) + Digit(RetryMark[2*i + 1]); INC(i) END;   (* LIMITS.md#fixed-by-the-standard *)
+  RETURN same
+END IsRetry;
+
+(* The end of the random of a server that knows TLS 1.3 and still answers with an older version. *)
+PROCEDURE IsMarked(data: BYTES; random: Bytes.Range): BOOLEAN;
+VAR at, i: INTEGER; same: BOOLEAN;
+BEGIN
+  at := random.start + 24; i := 0; same := data[at + 7] <= 1;
+  WHILE same & (i < 7) DO same := data[at + i] = ORD(OlderMark[i]); INC(i) END;   (* LIMITS.md#fixed-by-the-standard *)
+  RETURN same
+END IsMarked;
+
+PROCEDURE ReadServerHello*(data: BYTES; offer: Offer; VAR hello: Hello): INTEGER;
+VAR rest, random, session, all, body, versions, share, cookie: Bytes.Range; h: Hello; version, compression, kind, alert, selected: INTEGER;
+    ok, hasVersion, hasShare, hasCookie, other, twice: BOOLEAN;
+BEGIN
+  Body(data, rest); alert := 0; hasVersion := FALSE; hasShare := FALSE; hasCookie := FALSE; other := FALSE; twice := FALSE; selected := 0;
+  ok := W.Take(data, rest, 2, version) & W.Part(rest, 32, random) & W.Vector(data, rest, 1, session) & W.Take(data, rest, 2, h.suite)   (* LIMITS.md#fixed-by-the-standard *)
+      & W.Take(data, rest, 1, compression);
+  all.start := rest.start; all.count := 0;
+  IF ok & (rest.count > 0) THEN ok := W.Vector(data, rest, 2, all) & (rest.count = 0) END;
+  WHILE ok & (all.count > 0) DO
+    ok := W.Take(data, all, 2, kind) & W.Vector(data, all, 2, body);   (* LIMITS.md#fixed-by-the-standard *)
+    IF ~ok THEN
+    ELSIF kind = SupportedVersions THEN twice := twice OR hasVersion; hasVersion := TRUE; versions := body
+    ELSIF kind = KeyShare THEN twice := twice OR hasShare; hasShare := TRUE; share := body
+    ELSIF kind = Cookie THEN twice := twice OR hasCookie; hasCookie := TRUE; cookie := body
+    ELSE other := TRUE END
+  END;
+  IF ~ok THEN alert := DecodeError
+  ELSE
+    h.retry := IsRetry(data, random);
+    IF ~h.retry & ~hasVersion THEN h.old := TRUE; h.marked := IsMarked(data, random); alert := ProtocolVersion;
+      IF h.marked THEN alert := IllegalParameter END
+    ELSIF (version # 0303H) OR ~Same(data, session, offer.session) OR (compression # 0) OR twice THEN alert := IllegalParameter
+    ELSIF (h.suite < R.AES128) OR (h.suite > R.ChaCha) THEN alert := IllegalParameter
+    ELSIF other OR hasCookie & ~h.retry THEN alert := UnsupportedExtension
+    ELSIF ~hasVersion THEN alert := MissingExtension
+    ELSIF ~W.Take(data, versions, 2, selected) OR (versions.count # 0) THEN alert := DecodeError   (* LIMITS.md#fixed-by-the-standard *)
+    ELSIF selected # 0304H THEN alert := IllegalParameter
+    ELSIF h.retry THEN
+      IF hasShare THEN ok := W.Take(data, share, 2, h.group) & (share.count = 0) END;   (* LIMITS.md#fixed-by-the-standard *)
+      IF hasCookie THEN ok := ok & W.Vector(data, cookie, 2, h.cookie) & (cookie.count = 0) & (h.cookie.count > 0) END;
+      IF ~ok THEN alert := DecodeError ELSIF ~hasShare & ~hasCookie THEN alert := IllegalParameter END
+    ELSIF ~hasShare THEN alert := MissingExtension
+    ELSIF ~(W.Take(data, share, 2, h.group) & W.Vector(data, share, 2, h.share) & (share.count = 0)) THEN alert := DecodeError   (* LIMITS.md#fixed-by-the-standard *)
+    END
+  END;
+  hello := h;
+  RETURN alert
+END ReadServerHello;
+
+(* ---- What follows it ---- *)
+
+(* protocol has the name that the server chose, and count 0 if it chose none. *)
+PROCEDURE ReadExtensions*(data: BYTES; offer: Offer; VAR protocol: Bytes.Range): INTEGER;
+VAR rest, all, body, names: Bytes.Range; kind, alert: INTEGER; hasName, hasGroups, hasProtocol: BOOLEAN;
+BEGIN
+  Body(data, rest); alert := 0; protocol.count := 0; hasName := FALSE; hasGroups := FALSE; hasProtocol := FALSE;
+  IF ~W.Vector(data, rest, 2, all) OR (rest.count # 0) THEN alert := DecodeError; all.count := 0 END;
+  WHILE (alert = 0) & (all.count > 0) DO
+    IF ~W.Take(data, all, 2, kind) OR ~W.Vector(data, all, 2, body) THEN alert := DecodeError   (* LIMITS.md#fixed-by-the-standard *)
+    ELSIF (kind = ServerName) & (LEN(offer.host) > 0) THEN
+      IF hasName THEN alert := IllegalParameter ELSIF body.count # 0 THEN alert := DecodeError END;
+      hasName := TRUE
+    ELSIF kind = SupportedGroups THEN
+      IF hasGroups THEN alert := IllegalParameter
+      ELSIF ~W.Vector(data, body, 2, names) OR (body.count # 0) OR (names.count = 0) OR ODD(names.count) THEN alert := DecodeError END;
+      hasGroups := TRUE
+    ELSIF (kind = Protocols) & (LEN(offer.protocols) > 0) THEN
+      IF hasProtocol THEN alert := IllegalParameter
+      ELSIF ~W.Vector(data, body, 2, names) OR (body.count # 0) OR ~W.Vector(data, names, 1, protocol) OR (names.count # 0) OR (protocol.count = 0) THEN
+        alert := DecodeError
+      END;
+      hasProtocol := TRUE
+    ELSIF (kind = SignatureAlgorithms) OR (kind = CertificateAlgorithms) OR (kind = KeyShare) OR (kind = SupportedVersions) OR (kind = Cookie) THEN
+      alert := IllegalParameter
+    ELSE alert := UnsupportedExtension END
+  END;
+  RETURN alert
+END ReadExtensions;
+
+PROCEDURE IsAmong*(name, protocols: BYTES): BOOLEAN;
+VAR rest, part: Bytes.Range; found: BOOLEAN;
+BEGIN
+  rest.start := 0; rest.count := LEN(protocols); found := FALSE;
+  WHILE ~found & (rest.count > 0) DO
+    ASSERT(W.Vector(protocols, rest, 1, part)); found := W.Copy(protocols, part) = name
+  END;
+  RETURN found
+END IsAmong;
+
+(* The server asks for a certificate. The answer is always that there is none. *)
+PROCEDURE ReadRequest*(data: BYTES): INTEGER;
+VAR rest, context, all, body, names: Bytes.Range; kind, alert: INTEGER; has: BOOLEAN;
+BEGIN
+  Body(data, rest); alert := 0; has := FALSE;
+  IF ~W.Vector(data, rest, 1, context) OR ~W.Vector(data, rest, 2, all) OR (rest.count # 0) THEN alert := DecodeError; all.count := 0
+  ELSIF context.count # 0 THEN alert := IllegalParameter END;
+  WHILE (alert = 0) & (all.count > 0) DO
+    IF ~W.Take(data, all, 2, kind) OR ~W.Vector(data, all, 2, body) THEN alert := DecodeError   (* LIMITS.md#fixed-by-the-standard *)
+    ELSIF kind = SignatureAlgorithms THEN
+      IF has THEN alert := IllegalParameter
+      ELSIF ~W.Vector(data, body, 2, names) OR (body.count # 0) OR (names.count = 0) OR ODD(names.count) THEN alert := DecodeError END;
+      has := TRUE
+    END
+  END;
+  IF (alert = 0) & ~has THEN alert := MissingExtension END;
+  RETURN alert
+END ReadRequest;
+
+(* entries is the list of certificates, for NextCertificate. It is not empty. *)
+PROCEDURE ReadCertificate*(data: BYTES; VAR entries: Bytes.Range): INTEGER;
+VAR rest, context: Bytes.Range; alert: INTEGER;
+BEGIN
+  Body(data, rest); alert := 0;
+  IF ~W.Vector(data, rest, 1, context) OR ~W.Vector(data, rest, 3, entries) OR (rest.count # 0) OR (entries.count = 0) THEN alert := DecodeError
+  ELSIF context.count # 0 THEN alert := IllegalParameter END;
+  RETURN alert
+END ReadCertificate;
+
+(* Nothing was asked for that could stand beside a certificate. *)
+PROCEDURE NextCertificate*(data: BYTES; VAR entries, part: Bytes.Range): INTEGER;
+VAR extensions: Bytes.Range; alert: INTEGER;
+BEGIN
+  IF ~W.Vector(data, entries, 3, part) OR ~W.Vector(data, entries, 2, extensions) OR (part.count = 0) THEN alert := DecodeError
+  ELSIF extensions.count # 0 THEN alert := UnsupportedExtension
+  ELSE alert := 0 END;
+  RETURN alert
+END NextCertificate;
+
+PROCEDURE ReadVerify*(data: BYTES; VAR scheme: INTEGER; VAR signature: Bytes.Range): INTEGER;
+VAR rest: Bytes.Range; alert: INTEGER;
+BEGIN
+  Body(data, rest); alert := 0;
+  IF ~W.Take(data, rest, 2, scheme) OR ~W.Vector(data, rest, 2, signature) OR (rest.count # 0) THEN alert := DecodeError END;   (* LIMITS.md#fixed-by-the-standard *)
+  RETURN alert
+END ReadVerify;
+END TLS.Internal.Messages.

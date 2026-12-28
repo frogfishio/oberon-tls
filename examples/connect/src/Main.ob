@@ -1,0 +1,83 @@
+MODULE Main;
+(* Fetch the first page of a web server: main HOST PORT [FILE OF AUTHORITIES]. With a file, only the authorities in it are trusted, otherwise
+   those of the system. *)
+IMPORT Bytes, Stream := TLS.Stream, Certificates := TLS.Certificates, Managed := Bytes.Managed, E := Host.Events, NS := Net.Status, IO, IO.Console, Process, Text, Text.UTF8, Time;
+
+CONST Token = 1; MaxPage = 1000000;   (* bytes *)
+
+VAR request: BYTES;
+
+PROCEDURE Print(text: STRING); BEGIN ASSERT(Console.PrintLine(text) = IO.Ok) END Print;
+
+(* Send the request and print the answer. The result is the status that ended it, or IO.Ok if the page has more than MaxPage bytes.
+   Await comes before every step: it waits, and it says TimedOut once due has passed, also if the server never stops sending. *)
+PROCEDURE Talk(VAR s: Stream.Stream; VAR events: E.Handle; due: Time.Instant): INTEGER;
+VAR data: ARRAY 4096 OF BYTE; all: Bytes.Range; status, at, n, size: INTEGER; page, part: BYTES; text: STRING;
+BEGIN
+  all.count := LEN(request); ASSERT(Managed.CopyFrom(request, all, data, 0));
+  status := IO.Ok; at := 0; size := LEN(request);
+  WHILE (status = IO.Ok) & (at < size) DO
+    status := Stream.Await(events, s, Stream.Writable, Token, due);
+    IF status = IO.Ok THEN status := Stream.WriteSome(s, data, at, size - at, n); INC(at, n) END;
+    IF status = IO.WouldBlock THEN status := IO.Ok END
+  END;
+  (* Read the whole answer before you say that no more comes. Many servers drop the connection when they hear that. *)
+  WHILE (status = IO.Ok) & (LEN(page) <= MaxPage) DO
+    status := Stream.Await(events, s, Stream.Readable, Token, due);
+    IF status = IO.Ok THEN
+      status := Stream.ReadSome(s, data, 0, LEN(data), n);
+      IF n > 0 THEN ASSERT(Managed.Freeze(data, n, part) = Managed.Ok); page := page + part END;
+      IF status = IO.WouldBlock THEN status := IO.Ok END
+    END
+  END;
+  IF Text.Decode(page, text, n) = UTF8.Ok THEN Print(text) ELSE Print(Text.FromInt(LEN(page)) + " bytes") END;
+  RETURN status
+END Talk;
+
+(* Trust the authorities in this file and no others. If that fails, options remembers it, and Connect would refuse. This only says
+   it earlier, and with the place in the file. *)
+PROCEDURE Load(path: STRING; VAR options: Stream.Options): BOOLEAN;
+VAR status, errorAt: INTEGER;
+BEGIN
+  status := Certificates.LoadFile(path, options.roots, errorAt);
+  IF status # Certificates.Ok THEN Print(path + (": " + Certificates.Describe(status))) END;
+  IF errorAt >= 0 THEN Print("The certificate begins at byte " + (Text.FromInt(errorAt) + ".")) END;
+  RETURN status = Certificates.Ok
+END Load;
+
+(* Say that no more comes, until it is out. Close alone would throw away what is still inside. *)
+PROCEDURE SayEnd(VAR s: Stream.Stream; VAR events: E.Handle; due: Time.Instant);
+VAR status: INTEGER;
+BEGIN
+  status := Stream.ShutdownWrite(s);
+  WHILE status = IO.WouldBlock DO
+    status := Stream.Await(events, s, Stream.Writable, Token, due); IF status = IO.Ok THEN status := Stream.ShutdownWrite(s) END
+  END
+END SayEnd;
+
+PROCEDURE main(): INTEGER;
+VAR s: Stream.Stream; options: Stream.Options; report: Stream.Report; events: E.Handle; clock: Time.Clock; now, due: Time.Instant; delay: Time.Duration;
+    host, port, file: STRING; number, status, ignored: INTEGER;
+BEGIN
+  (* options is new, so it trusts what the system trusts, until something is loaded into options.roots. *)
+  IF (Process.Argument(0, host) # Process.Ok) OR (Process.Argument(1, port) # Process.Ok) OR (Text.ParseInt(port, number, ignored) # 0) THEN Print("Give HOST PORT [FILE OF AUTHORITIES]"); status := 2
+  ELSIF (Process.Argument(2, file) = Process.Ok) & ~Load(file, options) THEN status := 2
+  ELSE
+    request := Text.Encode("GET / HTTP/1.0\r\nHost: " + (host + "\r\n\r\n"));
+    Time.Now(clock, now); ASSERT(Time.Seconds(30, delay) & Time.Deadline(now, delay, due));
+    status := Stream.Connect(s, host, number, options, due, report);
+    IF status # IO.Ok THEN Print(report.text)
+    ELSE
+      ASSERT(NS.FromHost(E.Create(events)) = IO.Ok);
+      status := Stream.Watch(events, s, Stream.Both, Token);
+      IF (status = IO.Ok) OR (status = Stream.DataWaiting) THEN status := Talk(s, events, due) END;
+      SayEnd(s, events, due);
+      IF status = IO.End THEN status := 0
+      ELSIF status = IO.Ok THEN Print("The page has more than " + (Text.FromInt(MaxPage) + " bytes, and the rest was not read.")); status := 1
+      ELSE Print(Stream.Describe(status)) END;
+      ignored := E.Close(events); ignored := Stream.Close(s)
+    END
+  END;
+  RETURN status
+END main;
+END Main.

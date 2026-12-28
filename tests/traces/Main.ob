@@ -1,0 +1,225 @@
+MODULE Main;
+(* Does TLS erase its secrets? A session is made with a server that knows them all. Then the same session runs again without that server:
+   the random numbers are the same, and what the server said was kept. So every secret that lies in memory now was put there by the library.
+   Entropy is replaced by the one in tests/host/entropy. *)
+IMPORT SYSTEM, Bytes, Managed := Bytes.Managed, Certificates := TLS.Certificates, Session := TLS.Session, Stream := TLS.Stream, Entropy := Crypto.Internal.Entropy,
+  TCP := Net.TCP, IP := Net.IP, NS := Net.Status, E := Host.Events, Console := IO.Console, IO, Text, Time, Process, Forge, Peer, Traces;
+
+CONST
+  Host = "www.example.org"; Token = 1;
+  Given = "Jp8wKq2zRv5xLm7bTn3c"; Told = "Qd4hYs9fGk6jXe1uPa0o";   (* nothing that stands anywhere else *)
+  X25519 = 0; Hybrid = 1; P256 = 2;
+
+VAR
+  options: Session.Options; s: Session.Session; p: Peer.Server; now: INTEGER; title: STRING;
+  (* What the server said, one step for each letter of the script, and how the session stood in the end. *)
+  tape: ARRAY 100000 OF BYTE; ends: ARRAY 16 OF INTEGER; steps, want: INTEGER;
+  got: ARRAY 20000 OF BYTE; said: ARRAY 100 OF BYTE; label: ARRAY 32 OF BYTE;
+  ignored, sessions, calls: INTEGER;
+
+(* ---- With the server ---- *)
+
+PROCEDURE LearnWay(name: STRING; kind: INTEGER; way: Peer.Way);
+VAR none: BYTES; size: INTEGER;
+BEGIN
+  IF LEN(way.secret) > 0 THEN
+    IF p.suite = 1301H THEN size := 16 ELSE size := 32 END;
+    Traces.Learn(name + " secret", kind, way.secret); Traces.Learn(name + " key", kind, Peer.Label(way.secret, "key", none, size));
+    Traces.Learn(name + " iv", kind, Peer.Label(way.secret, "iv", none, 12)); Traces.Learn(name + " finished", kind, Peer.Label(way.secret, "finished", none, LEN(way.secret)))
+  END
+END LearnWay;
+
+(* The secrets of the handshake are learned first. What is known by then keeps its kind. *)
+PROCEDURE Collect(kind: INTEGER);
+BEGIN
+  Traces.Learn("shared secret", Traces.Handshake, p.secret); Traces.Learn("handshake secret", Traces.Handshake, p.handshake);
+  Traces.Learn("master secret", Traces.Handshake, p.master); Traces.Learn("exporter secret", Traces.Traffic, p.exporter);
+  LearnWay("server's", kind, p.mine); LearnWay("client's", kind, p.theirs); LearnWay("server's", kind, p.mineNext); LearnWay("client's", kind, p.theirsNext)
+END Collect;
+
+(* The private keys of the client are the numbers 3 and later that Entropy gives. *)
+PROCEDURE Shares;
+VAR block: ARRAY 64 OF BYTE; call, i, count: INTEGER; key: BYTES;
+BEGIN
+  FOR call := 3 TO 5 DO
+    IF call = 3 THEN count := 64 ELSE count := 32 END;
+    FOR i := 0 TO count - 1 DO block[i] := Entropy.table[call][i] END;
+    ASSERT(Managed.Freeze(block, count, key) = Managed.Ok); Traces.Learn("private key " + Text.FromInt(call - 2), Traces.Handshake, key)
+  END;
+  SYSTEM.WIPE(block)
+END Shares;
+
+PROCEDURE Record(script: STRING);
+VAR data: BYTES; i, kind: INTEGER; all: Bytes.Range;
+BEGIN
+  Traces.Forget; Entropy.Script(0); Shares; Traces.Learn("text of the server", Traces.Message, Text.Encode(Given)); Traces.Learn("text of the client", Traces.Message, Text.Encode(Told));
+  ASSERT(Session.Open(s, Host, options, now) = Session.Ok); Peer.Listen(p, s); steps := 0; want := Session.Again; kind := Traces.Handshake;
+  WHILE (steps < LEN(script)) & (want = Session.Again) DO
+    data := Peer.Make(p, script[steps]); IF script[steps] = "F" THEN kind := Traces.Traffic END; Collect(kind);
+    i := 0; IF steps > 0 THEN i := ends[steps - 1] END;
+    all.count := LEN(data); ASSERT(Managed.CopyFrom(data, all, tape, i)); ends[steps] := i + all.count; INC(steps);
+    Peer.Feed(p, s, data); want := Peer.Read(p, s); Peer.Listen(p, s); Collect(kind)
+  END;
+  Session.Close(s)
+END Record;
+
+(* Nothing of the server is left after this. *)
+PROCEDURE Clean;
+VAR none: Peer.Server;
+BEGIN p := none; Traces.Erase; ASSERT(Traces.HeapIsClean(title + ": the preparation", Traces.All)); INC(sessions) END Clean;
+
+(* ---- Without it ---- *)
+
+PROCEDURE Stack(call: STRING);
+BEGIN INC(calls); ASSERT(Traces.StackIsClean(title + (": " + call), {Traces.Handshake, Traces.Traffic})) END Stack;
+
+PROCEDURE Heap(place: STRING; kinds: SET);
+BEGIN ASSERT(Traces.HeapIsClean(title + (": " + place), kinds)) END Heap;
+
+(* Each of these is one call, and right after it a copy of the stack. *)
+
+PROCEDURE Open;
+VAR status: INTEGER;
+BEGIN Traces.Ready; status := Session.Open(s, Host, options, now); ignored := Traces.Move(Traces.to, Traces.low, Traces.Deep); ASSERT(status = Session.Ok); Stack("Open") END Open;
+
+PROCEDURE Supply(start, count: INTEGER; VAR n: INTEGER);
+VAR status: INTEGER;
+BEGIN Traces.Ready; status := Session.Supply(s, tape, start, count, n); ignored := Traces.Move(Traces.to, Traces.low, Traces.Deep); ASSERT(status >= 0); Stack("Supply") END Supply;
+
+PROCEDURE Read(count: INTEGER; VAR n: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN Traces.Ready; status := Session.ReadSome(s, got, 0, count, n); ignored := Traces.Move(Traces.to, Traces.low, Traces.Deep); Stack("ReadSome"); RETURN status END Read;
+
+PROCEDURE Drain;
+VAR n: INTEGER;
+BEGIN
+  REPEAT Traces.Ready; ASSERT(Session.Drain(s, got, 0, LEN(got), n) = Session.Ok); ignored := Traces.Move(Traces.to, Traces.low, Traces.Deep); Stack("Drain") UNTIL n = 0
+END Drain;
+
+PROCEDURE Write;
+VAR status, n: INTEGER;
+BEGIN Traces.Ready; status := Session.WriteSome(s, said, 0, LEN(Told), n); ignored := Traces.Move(Traces.to, Traces.low, Traces.Deep); ASSERT(status = Session.Ok); Stack("WriteSome") END Write;
+
+PROCEDURE Export;
+VAR right: BOOLEAN;
+BEGIN Traces.Ready; right := Session.Export(s, "EXPORTER-test", label) = Session.Ok; ignored := Traces.Move(Traces.to, Traces.low, Traces.Deep); ASSERT(right); Stack("Export") END Export;
+
+PROCEDURE Shutdown;
+VAR status: INTEGER;
+BEGIN Traces.Ready; status := Session.ShutdownWrite(s); ignored := Traces.Move(Traces.to, Traces.low, Traces.Deep); ASSERT(status = Session.Ok); Stack("ShutdownWrite") END Shutdown;
+
+PROCEDURE Close;
+BEGIN Traces.Ready; Session.Close(s); ignored := Traces.Move(Traces.to, Traces.low, Traces.Deep); Stack("Close") END Close;
+
+(* The same session again. count: how many bytes to read of what the server says, so that a part of it stays in the session. *)
+PROCEDURE Again(count: INTEGER);
+VAR i, at, n, status: INTEGER;
+BEGIN
+  Entropy.Script(0); Open; Drain; at := 0; status := Session.Again;
+  FOR i := 0 TO steps - 1 DO
+    WHILE (at < ends[i]) & (status = Session.Again) DO Supply(at, ends[i] - at, n); INC(at, n); status := Read(count, n); IF status = Session.Ok THEN status := Session.Again END; Drain END
+  END;
+  ASSERT(status = want);
+  IF Session.Export(s, "x", label) = Session.Ok THEN
+    Heap("the handshake", {Traces.Handshake}); Write; Drain; Export; Shutdown; Drain
+  ELSIF want # Session.Again THEN Heap("the failure", {Traces.Handshake, Traces.Traffic}) END;
+  Close; Heap("Close", Traces.All)
+END Again;
+
+(* ---- The same over TLS.Stream ---- *)
+
+PROCEDURE Due(VAR due: Time.Instant);
+VAR clock: Time.Clock; start: Time.Instant; delay: Time.Duration;
+BEGIN Time.Now(clock, start); ASSERT(Time.Milliseconds(20000, delay) & Time.Deadline(start, delay, due)) END Due;
+
+PROCEDURE Over(count: INTEGER);
+VAR listener: TCP.Listener; server: TCP.Stream; stream: Stream.Stream; end: IP.Endpoint; events: E.Handle; due: Time.Instant; report: Stream.Report; port, code, n, at, key, flags: INTEGER;
+BEGIN
+  ASSERT(IP.ParseEndpoint("127.0.0.1:0", end) & (TCP.Listen(listener, end, 4) = IO.Ok) & (TCP.Port(listener, port) = IO.Ok)); Due(due);
+  ASSERT((Stream.ConnectPlain(stream, "127.0.0.1", port, due, report) = IO.Ok) & (NS.FromHost(E.Create(events)) = IO.Ok));
+  REPEAT code := TCP.Accept(listener, server); IF code = IO.WouldBlock THEN ignored := E.Wait(events, 5, key, flags) END UNTIL code # IO.WouldBlock; ASSERT(code = IO.Ok);
+  Entropy.Script(0); ASSERT(Stream.Secure(stream, Host, options, 0) = IO.Ok); at := 0;
+  code := Stream.Watch(events, stream, Stream.Readable, Token); ASSERT((code = IO.Ok) OR (code = Stream.DataWaiting));
+  WHILE at < ends[steps - 1] DO code := TCP.WriteSome(server, tape, at, ends[steps - 1] - at, n); ASSERT((code = IO.Ok) OR (code = IO.WouldBlock)); INC(at, n) END;
+  REPEAT code := Stream.Finish(stream); IF code = IO.WouldBlock THEN ASSERT(Stream.Await(events, stream, Stream.Readable, Token, due) = IO.Ok) END UNTIL code # IO.WouldBlock;
+  IF want = Session.Again THEN
+    ASSERT(code = IO.Ok);
+    REPEAT code := Stream.ReadSome(stream, got, 0, count, n); IF code = IO.WouldBlock THEN ASSERT(Stream.Await(events, stream, Stream.Readable, Token, due) = IO.Ok) END UNTIL code # IO.WouldBlock;
+    ASSERT((code = IO.Ok) & (n = count) & (got[0] = ORD(Given[0]))); ASSERT((Stream.WriteSome(stream, said, 0, LEN(Told), n) = IO.Ok) & (n = LEN(Told)))
+  ELSE ASSERT((code = Stream.NotSecure) & (Stream.Reason(stream) = want)) END;
+  ignored := E.Close(events); ignored := Stream.Close(stream); ignored := TCP.Close(server); ignored := TCP.CloseListener(listener);
+  Heap("Stream.Close", Traces.All)
+END Over;
+
+(* ---- What is looked at ---- *)
+
+PROCEDURE New(suite, group: INTEGER; what: STRING);
+BEGIN
+  Peer.Defaults(p); p.suite := suite; p.data := Text.Encode(Given); title := Text.FromInt(suite - 1300H) + (", group " + (Text.FromInt(group) + (", " + what)));
+  IF group = Hybrid THEN Peer.UseHybrid(p) ELSIF group = P256 THEN Peer.UseP256(p); p.retryGroup := 17H END
+END New;
+
+PROCEDURE Session1(suite, group: INTEGER; script: STRING; count, end: INTEGER; stream: BOOLEAN);
+VAR all: STRING;
+BEGIN
+  IF group = P256 THEN all := "Q" + script ELSE all := script END;
+  Record(all); IF want # end THEN ASSERT(Console.PrintLine(title + (" ended with " + Session.Describe(want))) = IO.Ok) END; ASSERT(want = end);
+  Clean; IF stream THEN Over(count) ELSE Again(count) END
+END Session1;
+
+PROCEDURE Good(suite, group: INTEGER);
+BEGIN
+  New(suite, group, "whole"); Session1(suite, group, "HECVFD", LEN(got), Session.Again, FALSE);
+  New(suite, group, "text left"); Session1(suite, group, "HECVFD", 5, Session.Again, FALSE);
+  New(suite, group, "new keys"); Session1(suite, group, "HECVFDUWD", LEN(got), Session.Again, FALSE);
+  New(suite, group, "ended"); Session1(suite, group, "HECVFDN", LEN(got), Session.Ended, FALSE)
+END Good;
+
+(* A certificate for this host by an authority that nobody trusts. *)
+PROCEDURE Stranger(): BYTES;
+VAR leaf: Forge.Spec;
+BEGIN Forge.Leaf(leaf); leaf.issuer := "Other"; leaf.signer := 200; RETURN Forge.Issue(leaf) END Stranger;
+
+(* Given up at every point, and each way to fail in the middle. *)
+PROCEDURE Bad(suite, group: INTEGER);
+VAR i: INTEGER; script: STRING; letters: STRING;
+BEGIN
+  (* Before the first answer the private keys are still there. *)
+  IF group # P256 THEN
+    New(suite, group, "closed at once"); Session1(suite, group, "", LEN(got), Session.Again, FALSE);
+    New(suite, group, "alert at once"); Session1(suite, group, "A", LEN(got), Session.NoAgreement, FALSE)
+  END;
+  letters := "HECV"; script := "";
+  FOR i := 0 TO 3 DO script := script + STR(letters[i]); New(suite, group, "closed after " + script); Session1(suite, group, script, LEN(got), Session.Again, FALSE) END;
+  New(suite, group, "wrong signature"); p.flip := "V"; p.at := 20; Session1(suite, group, "HECV", LEN(got), Session.NotAuthentic, FALSE);
+  New(suite, group, "wrong proof"); p.flip := "F"; Session1(suite, group, "HECVF", LEN(got), Session.NotAuthentic, FALSE);
+  New(suite, group, "not trusted"); p.chain := Peer.Entry(Stranger()); Session1(suite, group, "HEC", LEN(got), Session.NotTrusted, FALSE);
+  New(suite, group, "alert"); Session1(suite, group, "HEA", LEN(got), Session.Refused, FALSE);
+  New(suite, group, "changed record"); p.raw := Peer.Plain(23, Peer.Zeros(40)); Session1(suite, group, "HP", LEN(got), Session.NotAuthentic, FALSE);
+  New(suite, group, "changed later"); p.raw := Peer.Plain(23, Peer.Zeros(40)); Session1(suite, group, "HECVFDP", LEN(got), Session.NotAuthentic, FALSE)
+END Bad;
+
+PROCEDURE Streams(suite, group: INTEGER);
+BEGIN
+  New(suite, group, "stream"); Session1(suite, group, "HECVFD", LEN(Given), Session.Again, TRUE);
+  New(suite, group, "stream, text left"); Session1(suite, group, "HECVFD", 5, Session.Again, TRUE);
+  New(suite, group, "stream, wrong proof"); p.flip := "F"; Session1(suite, group, "HECVF", 5, Session.NotAuthentic, TRUE)
+END Streams;
+
+PROCEDURE main(): INTEGER;
+VAR room: ARRAY 17000 OF BYTE; root: Forge.Spec; errorAt, suite, group, i: INTEGER; only: STRING;
+BEGIN
+  Traces.Start(room); IF Process.Argument(0, only) # Process.Ok THEN only := "" END;
+  FOR i := 0 TO LEN(Told) - 1 DO said[i] := ORD(Told[i]) END;
+  now := Certificates.Now(); Peer.Begin(now - Forge.Day, now + 365*Forge.Day);
+  Forge.Authority(root, "Root", 100, "Root", 100); root.from := now - Forge.Day; root.until := now + 365*Forge.Day; ASSERT(Certificates.Read(Forge.Issue(root), options.roots, errorAt) = Certificates.Ok);
+  FOR suite := 1301H TO 1303H DO
+    FOR group := X25519 TO P256 DO
+      IF (only = "") OR (only = "good") THEN Good(suite, group) END;
+      IF (only = "") OR (only = "bad") THEN Bad(suite, group) END;
+      IF ((only = "") OR (only = "stream")) & (group # P256) THEN Streams(suite, group) END
+    END
+  END;
+  ASSERT(Console.PrintLine(Text.FromInt(sessions) + (" sessions, " + (Text.FromInt(calls) + (" calls, " + (Text.FromInt(Traces.bytes DIV 1000000) + " MB"))))) = IO.Ok); RETURN 0
+END main;
+END Main.

@@ -1,0 +1,40 @@
+MODULE Stops;
+
+IMPORT Session := TLS.Session, Peer, Forge;
+
+(* ShutdownWrite after every byte of the first flight of the server, up to the last one, or after every step of them. That gives
+   the session up. *)
+PROCEDURE Run*(options: Session.Options; now, step: INTEGER);
+VAR s: Session.Session; p: Peer.Server; way, i, k, left, n: INTEGER; script: STRING; data: BYTES; block: ARRAY 40 OF BYTE; stopped, protected: BOOLEAN; copy: Session.Session;
+BEGIN
+  FOR way := 0 TO 3 DO
+    IF way = 0 THEN script := "HSECVF" ELSIF way = 1 THEN script := "HSERCVF" ELSIF way = 2 THEN script := "QSHECVF" ELSE script := "QSHERCVF" END; i := 0;
+    REPEAT
+      Session.Close(s); Peer.Defaults(p); ASSERT(Session.Open(s, "www.example.org", options, now) = Session.Ok); IF way = 2 THEN p.cookie := Forge.Hex("AB") ELSIF way = 3 THEN p.retryGroup := 17H END;
+      left := i; k := 0; stopped := FALSE; protected := FALSE; Peer.Listen(p, s);
+      WHILE ~stopped & (k < LEN(script)) DO
+        IF (way = 3) & (k = 2) THEN Peer.UseP256(p) END;
+        data := Peer.Make(p, script[k]);
+        IF left < LEN(data) THEN stopped := TRUE; Peer.Feed(p, s, Peer.Part(data, 0, left))
+        ELSE Peer.Feed(p, s, data); DEC(left, LEN(data)); protected := protected OR (script[k] = "H"); Peer.Listen(p, s); INC(k) END
+      END;
+      IF stopped THEN
+        ASSERT(~Session.Ready(s) & (Session.ShutdownWrite(s) = Session.Ok));
+        ASSERT(Session.Status(s) = Session.Closed); ASSERT(Session.Sending(s) & ~Session.Ready(s)); copy := s;
+        ASSERT((Session.ShutdownWrite(copy) = Session.Closed) & (Session.Cut(s) = Session.Closed) & (Session.ReadSome(s, block, 0, 40, n) = Session.Closed) & (n = 0));
+        ASSERT((Session.WriteSome(s, block, 0, 40, n) = Session.Closed) & (n = 0) & (Session.Export(s, "x", block) = Session.Closed));
+        (* Only the end goes out, and only under the keys of the moment. *)
+        Peer.Listen(p, s); ASSERT(p.closed & (p.plain = ~protected) & ~p.finished & (p.alert = Peer.None));
+        (* The rest of the flight changes nothing. Making it is slow, so now and then. *)
+        Peer.Feed(p, s, Peer.Part(data, left, LEN(data) - left)); INC(k); IF i MOD 25 # 0 THEN k := LEN(script) END;
+        WHILE k < LEN(script) DO Peer.Feed(p, s, Peer.Make(p, script[k])); INC(k) END;
+        ASSERT((Session.Status(s) = Session.Closed) & ~Session.Ready(s) & ~Session.Sending(s) & (Session.Supply(s, block, 0, 40, n) = Session.Closed) & (n = 0))
+      END;
+      INC(i, step)
+    UNTIL ~stopped;
+    ASSERT(Session.Ready(s) & p.finished & (i > 600))
+  END;
+  Session.Close(s)
+END Run;
+
+END Stops.

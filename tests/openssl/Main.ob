@@ -1,0 +1,156 @@
+MODULE Main;
+(* Compares the library with `openssl verify`: first every case of tests, then random chains.
+   Arguments: the openssl program, how many random chains, and a file of certificates to read as well. Needs OpenSSL, so it is not one of the ordinary tests. *)
+IMPORT Cases, Certificates := TLS.Certificates, Forge, IO, IO.Console, Judge, Process, Random, Text;
+
+VAR differences: INTEGER;
+
+PROCEDURE Print(text: STRING);
+BEGIN ASSERT(Console.PrintLine(text) = IO.Ok) END Print;
+
+(* The error in what OpenSSL said, without the rest. *)
+PROCEDURE Brief(said: STRING): STRING;
+VAR at: INTEGER; text: STRING;
+BEGIN
+  at := Text.Find(said, "error "); text := said;
+  IF at >= 0 THEN ASSERT(Text.Substr(said, at, LEN(said) - at, text)); at := Text.Find(text, "\n"); IF at > 0 THEN ASSERT(Text.Substr(text, 0, at, text)) END END;
+  RETURN Text.Trim(text)
+END Brief;
+
+PROCEDURE Known;
+VAR c: Cases.Case; number, count, expected: INTEGER; accepts: BOOLEAN; said: STRING;
+BEGIN
+  count := 0;
+  FOR number := 0 TO 299 DO
+    IF Cases.Get(number, c) THEN
+      INC(count); accepts := Judge.Accepts(c.chain, c.roots, c.host, c.now, c.purpose, said);
+      IF c.openssl = Cases.Agrees THEN expected := ORD(c.want = Certificates.Ok) ELSE expected := ORD(c.openssl = Cases.Accepts) END;
+      IF ORD(accepts) # expected THEN INC(differences); Print("DIFFERENT " + (Text.FromInt(number) + (" " + (c.name + (": " + Brief(said)))))) 
+      ELSIF c.openssl # Cases.Agrees THEN Print("as listed " + (Text.FromInt(number) + (" " + (c.name + (": " + (c.why + (". " + Brief(said))))))))
+      ELSIF ~accepts THEN Print("agree " + (Text.FromInt(number) + (" " + (Certificates.Describe(c.want) + (" | " + Brief(said)))))) END
+    END
+  END;
+  Print(Text.FromInt(count) + " cases")
+END Known;
+
+(* Subject, issuer, serial and times of all certificates in a file, as `openssl x509` prints them. *)
+PROCEDURE Contents(path: STRING);
+VAR list: Certificates.List; c: Certificates.Certificate; errorAt, i: INTEGER; said, want: STRING;
+
+  PROCEDURE Moment(seconds: INTEGER): STRING;
+  VAR text: STRING;
+  BEGIN
+    ASSERT(Text.Replace(Certificates.FormatTime(seconds), "T", " ", text));
+    RETURN text + "\n"
+  END Moment;
+BEGIN
+  ASSERT(Certificates.LoadFile(path, list, errorAt) = Certificates.Ok);
+  FOR i := 0 TO Certificates.Count(list) - 1 DO
+    ASSERT(Certificates.Get(list, i, c)); said := Judge.Show(c.der);
+    want := "subject=" + (c.subject + ("\nissuer=" + (c.issuer + ("\nserial=" + (c.serial + ("\nnotBefore=" + (Moment(c.notBefore) + ("notAfter=" + Moment(c.notAfter)))))))));
+    IF said # want THEN INC(differences); Print("DIFFERENT contents:\n" + (said + want)) END
+  END;
+  Print(Text.FromInt(Certificates.Count(list)) + " certificates in the file")
+END Contents;
+
+PROCEDURE Pick(VAR r: Random.State; bound: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN ASSERT(Random.Below(r, bound, value)); RETURN value END Pick;
+
+PROCEDURE Name(VAR r: Random.State): BYTES;
+VAR n: INTEGER; name: BYTES;
+BEGIN
+  n := Pick(r, 12);
+  IF n = 0 THEN name := Forge.DNS("example.org") ELSIF n = 1 THEN name := Forge.DNS("a.example.org") ELSIF n = 2 THEN name := Forge.DNS("*.example.org")
+  ELSIF n = 3 THEN name := Forge.DNS("b.a.example.org") ELSIF n = 4 THEN name := Forge.DNS("example.net") ELSIF n = 5 THEN name := Forge.DNS("xexample.org")
+  ELSIF n = 6 THEN name := Forge.IP("0A010203") ELSIF n = 7 THEN name := Forge.IP("20010DB8000000000000000000000001")
+  ELSIF n = 8 THEN name := Forge.Mail("ann@example.org") ELSIF n = 9 THEN name := Forge.Mail("bob@a.example.org")
+  ELSIF n = 10 THEN name := Forge.DNS("*.a.example.org") ELSE name := Forge.DNS("A.EXAMPLE.ORG") END;
+  RETURN name
+END Name;
+
+(* Asterisks and excluded names that lie below them are left out: there this library is stricter on purpose. *)
+PROCEDURE Base(VAR r: Random.State; excluded: BOOLEAN): BYTES;
+VAR n: INTEGER; base: BYTES;
+BEGIN
+  n := Pick(r, 11);
+  IF excluded & ((n = 1) OR (n = 2)) THEN n := 0 END;
+  IF n = 0 THEN base := Forge.DNS("example.org") ELSIF n = 1 THEN base := Forge.DNS("a.example.org") ELSIF n = 2 THEN base := Forge.DNS(".a.example.org")
+  ELSIF n = 3 THEN base := Forge.DNS("") ELSIF n = 4 THEN base := Forge.DNS("net") ELSIF n = 5 THEN base := Forge.IP("0A000000FF000000")
+  ELSIF n = 6 THEN base := Forge.IP("20010DB8000000000000000000000000FFFFFFFF000000000000000000000000") ELSIF n = 7 THEN base := Forge.Mail("example.org")
+  ELSIF n = 8 THEN base := Forge.Mail(".example.org") ELSIF n = 9 THEN base := Forge.Directory(Forge.Named("Leaf")) ELSE base := Forge.DNS("example.org") END;
+  RETURN base
+END Base;
+
+(* A row of authorities, each signed by the one before, most of them in order, and a certificate below. *)
+PROCEDURE Chain(VAR r: Random.State; VAR chain, roots, leafs: BYTES; VAR host: STRING; VAR now, purpose: INTEGER);
+VAR s: Forge.Spec; der: ARRAY 8 OF BYTES; swap: BYTES; count, i, j, n: INTEGER;
+
+  PROCEDURE Often(VAR r: Random.State; one: INTEGER): BOOLEAN;
+  BEGIN RETURN Pick(r, one) = 0 END Often;
+BEGIN
+  count := 2 + Pick(r, 4);
+  FOR i := 0 TO count - 1 DO
+    IF i = 0 THEN Forge.Authority(s, "Authority 0", 200, "Authority 0", 200)
+    ELSE Forge.Authority(s, "Authority " + Text.FromInt(i), 200 + i, "Authority " + Text.FromInt(i - 1), 199 + i) END;
+    IF Often(r, 25) THEN s.authority := FALSE; s.usage := 80H END;
+    IF Often(r, 5) THEN s.maxPath := Pick(r, 4) END;
+    IF Often(r, 10) THEN s.usage := Forge.Absent ELSIF Often(r, 25) THEN s.usage := 2 END;
+    IF Often(r, 10) THEN s.purposes := "12" ELSIF Often(r, 25) THEN s.purposes := "2" ELSIF Often(r, 25) THEN s.purposes := "1" END;
+    IF Often(r, 4) THEN s.constraints := Forge.Permit(Base(r, FALSE)) END;
+    IF Often(r, 6) THEN s.constraints := s.constraints + Forge.Exclude(Base(r, TRUE)) END;
+    IF Often(r, 25) THEN s.signer := 150 END;
+    IF Often(r, 20) THEN s.until := s.from + Pick(r, 60)*Forge.Day END;
+    IF Often(r, 40) THEN s.more := Forge.Extension("2A0304", TRUE, Forge.Hex("0500")) END;
+    IF Often(r, 12) & (i > 0) THEN s.subject := s.issuer END;
+    der[i] := Forge.Issue(s)
+  END;
+  Forge.Leaf(s); s.issuer := "Authority " + Text.FromInt(count - 1); s.signer := 199 + count; s.names := Name(r);
+  WHILE Often(r, 2) DO s.names := s.names + Name(r) END;
+  n := Pick(r, 8); IF n = 0 THEN s.purposes := "" ELSIF n = 1 THEN s.purposes := "2" ELSIF n = 2 THEN s.purposes := "12" END;
+  IF Often(r, 5) THEN s.usage := Forge.Absent END;
+  IF Often(r, 20) THEN s.signer := 150 END;
+  chain := Forge.Issue(s);
+  n := Pick(r, 12); purpose := Certificates.Server;
+  IF n = 0 THEN purpose := Certificates.Client ELSIF n <= 3 THEN host := "example.org" ELSIF n <= 6 THEN host := "a.example.org" ELSIF n = 7 THEN host := "b.a.example.org"
+  ELSIF n = 8 THEN host := "10.1.2.3" ELSIF n = 9 THEN host := "2001:db8::1" ELSIF n = 10 THEN host := "example.net" ELSE host := "xexample.org" END;
+  now := Forge.Start + Pick(r, 60)*Forge.Day; IF Often(r, 20) THEN now := now + 400*Forge.Day END;
+  (* One is trusted, mostly the first. The others are sent, seldom one is lost. *)
+  j := 0; IF Often(r, 6) THEN j := Pick(r, count) END;
+  roots := der[j];
+  FOR i := count - 1 TO 1 BY -1 DO n := Pick(r, i + 1); swap := der[i]; der[i] := der[n]; der[n] := swap END;
+  FOR i := 0 TO count - 1 DO IF ~Often(r, 25) THEN chain := chain + der[i] END END
+END Chain;
+
+PROCEDURE Randomly(count: INTEGER);
+VAR r: Random.State; i, now, purpose, status, errorAt, right: INTEGER; chain, roots, leafs: BYTES; host, none, said: STRING; accepts: BOOLEAN;
+    list, trusted: Certificates.List; options: Certificates.Options; report: Certificates.Report; seen: ARRAY 32 OF INTEGER;
+BEGIN
+  Random.Seed(r, 20261226); right := 0;
+  FOR i := 1 TO count DO
+    host := none; Chain(r, chain, roots, leafs, host, now, purpose);
+    ASSERT(Certificates.Read(chain, list, errorAt) = Certificates.Ok); ASSERT(Certificates.Read(roots, trusted, errorAt) = Certificates.Ok);
+    options.host := host; options.now := now; options.purpose := purpose;
+    status := Certificates.VerifyWith(list, trusted, options, report); INC(seen[status]);
+    accepts := Judge.Accepts(chain, roots, host, now, purpose, said);
+    IF accepts # (status = Certificates.Ok) THEN
+      INC(differences); Print("DIFFERENT random " + (Text.FromInt(i) + (": " + (Certificates.Explain(report) + (" | " + Brief(said))))));
+      Judge.Save("different-" + (Text.FromInt(i) + ".pem"), chain, 0, 100); Judge.Save("different-" + (Text.FromInt(i) + "-roots.pem"), roots, 0, 100)
+    END
+  END;
+  Print(Text.FromInt(count) + " random chains");
+  FOR i := 0 TO LEN(seen) - 1 DO IF seen[i] > 0 THEN Print("  " + (Text.FromInt(seen[i]) + (" times: " + Certificates.Describe(i)))) END END
+END Randomly;
+
+PROCEDURE main(): INTEGER;
+VAR text: STRING; count, at: INTEGER;
+BEGIN
+  count := 300;
+  IF Process.Argument(1, text) = Process.Ok THEN ASSERT(Text.ParseInt(text, count, at) = 0) END;
+  IF Process.Argument(2, text) = Process.Ok THEN Contents(text) END;
+  Known; Randomly(count);
+  Forge.Forget;
+  Print(Text.FromInt(differences) + " differences that are not listed"); ASSERT(differences = 0);
+  RETURN 0
+END main;
+END Main.

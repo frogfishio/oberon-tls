@@ -1,0 +1,57 @@
+MODULE TLS.Internal.Keys;
+
+(* Private to this package. Checks the signature of one certificate with the key of another. *)
+IMPORT Crypto.Ed25519, Crypto.ECDSA, Crypto.RSA, Crypto.SHA256, Crypto.SHA384, Crypto.SHA512, KeyFiles := Crypto.Keys,
+  DER := TLS.Internal.DER, F := TLS.Internal.Fields;
+
+CONST
+  Good* = 0; Other* = 1; Short* = 2; Broken* = 3;
+
+(* Can this key be used at all? Good, Other for a kind that is not supported, Short or Broken. *)
+PROCEDURE Check*(data: BYTES; f: F.Fields): INTEGER;
+VAR info: BYTES; ed: Ed25519.PublicKey; ec: ECDSA.PublicKey; rsa: RSA.PublicKey; answer: INTEGER; ok: BOOLEAN;
+BEGIN
+  IF f.keyKind = F.UnknownKey THEN answer := Other
+  ELSIF (f.keyKind = F.RSA) & (f.keyBits > 0) & (f.keyBits < RSA.MinBits) THEN answer := Short
+  ELSE
+    info := DER.Copy(data, f.key);
+    IF f.keyKind = F.RSA THEN ok := KeyFiles.ReadRSABytes(info, rsa) = KeyFiles.Ok
+    ELSIF f.keyKind = F.Ed25519 THEN ok := KeyFiles.ReadEd25519Bytes(info, ed) = KeyFiles.Ok
+    ELSE ok := KeyFiles.ReadECDSABytes(info, ec) = KeyFiles.Ok END;
+    IF ok THEN answer := Good ELSE answer := Broken END
+  END;
+  RETURN answer
+END Check;
+
+PROCEDURE VerifyECDSA(key: ECDSA.PublicKey; algorithm: INTEGER; signed, signature: BYTES): INTEGER;
+VAR short: SHA256.Digest; middle: SHA384.Digest; long: SHA512.Digest; status: INTEGER;
+BEGIN
+  IF algorithm = F.ECDSA256 THEN SHA256.HashBytes(signed, short); status := ECDSA.VerifyDigest(key, short, signature, ECDSA.DER)
+  ELSIF algorithm = F.ECDSA384 THEN SHA384.HashBytes(signed, middle); status := ECDSA.VerifyDigest(key, middle, signature, ECDSA.DER)
+  ELSE SHA512.HashBytes(signed, long); status := ECDSA.VerifyDigest(key, long, signature, ECDSA.DER) END;
+  RETURN status
+END VerifyECDSA;
+
+(* Did the key of issuer, which Check found good, sign f? No as well when its kind does not fit the algorithm. *)
+PROCEDURE Signed*(data: BYTES; f: F.Fields; other: BYTES; issuer: F.Fields): BOOLEAN;
+VAR info, signed, signature: BYTES; ed: Ed25519.PublicKey; ec: ECDSA.PublicKey; rsa: RSA.PublicKey; scheme: INTEGER; right: BOOLEAN;
+BEGIN
+  info := DER.Copy(other, issuer.key); signed := DER.Copy(data, f.signed); signature := DER.Copy(data, f.signature); right := FALSE;
+  IF issuer.keyKind = F.Ed25519 THEN
+    IF (f.algorithm = F.EdDSA) & (KeyFiles.ReadEd25519Bytes(info, ed) = KeyFiles.Ok) THEN
+      right := Ed25519.VerifyBytes(ed, signed, signature) = Ed25519.Ok
+    END
+  ELSIF issuer.keyKind = F.RSA THEN
+    IF f.algorithm = F.RSA256 THEN scheme := RSA.RS256 ELSIF f.algorithm = F.RSA384 THEN scheme := RSA.RS384
+    ELSIF f.algorithm = F.RSA512 THEN scheme := RSA.RS512 ELSIF f.algorithm = F.PSS256 THEN scheme := RSA.PS256
+    ELSIF f.algorithm = F.PSS384 THEN scheme := RSA.PS384 ELSIF f.algorithm = F.PSS512 THEN scheme := RSA.PS512
+    ELSE scheme := -1 END;
+    IF (scheme >= 0) & (KeyFiles.ReadRSABytes(info, rsa) = KeyFiles.Ok) THEN
+      right := RSA.VerifyBytes(rsa, signed, signature, scheme) = RSA.Ok
+    END
+  ELSIF (f.algorithm >= F.ECDSA256) & (f.algorithm <= F.ECDSA512) THEN
+    IF KeyFiles.ReadECDSABytes(info, ec) = KeyFiles.Ok THEN right := VerifyECDSA(ec, f.algorithm, signed, signature) = ECDSA.Ok END
+  END;
+  RETURN right
+END Signed;
+END TLS.Internal.Keys.
