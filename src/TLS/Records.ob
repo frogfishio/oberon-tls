@@ -1,0 +1,251 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+
+(** The record layer of TLS 1.3 (RFC 8446 section 5), one record at a time, in
+    arrays you own: Write makes a record, Need says how long the record is that
+    begins with these bytes, and Read opens it.
+
+    A Reader and a Writer start without protection, as a connection does. Give
+    them a key with ProtectReader and ProtectWriter, and from then on records
+    are encrypted and numbered: they open once each, in the order they were
+    made, and any other order is BadRecord.
+
+    Nothing here waits, allocates or keeps a record. What was secret in the
+    working arrays is wiped before each call returns. The length of a content
+    and its type are found among the padding without a branch or an index that
+    depends on them. The result gives the length away, as every use of it does.
+
+    Aliasing: the arrays of a call must not share a byte. *)
+MODULE TLS.Records;
+IMPORT SYSTEM, Binary, Buf, Bytes, W := Crypto.Words, Aead := Crypto.Aead, S := TLS.Status;
+
+CONST
+  (** The bytes before a record's content. LIMITS.md#record *)
+  Header* = 5;
+  (** The longest content of one record. LIMITS.md#record *)
+  MaxContent* = 16384;
+  (** The longest record a peer may send. LIMITS.md#record *)
+  MaxRecord* = Header + MaxContent + 256;
+  (** The longest record Write makes: content, its type and the tag. LIMITS.md#record *)
+  MaxWritten* = Header + MaxContent + 1 + Aead.Overhead;
+  (** The shortest and longest value of RFC 8449's record size limit, which
+      counts the content's type and the padding. LIMITS.md#record *)
+  LeastSize* = 64; MostSize* = MaxContent + 1;
+  (** The nonce of every TLS 1.3 cipher. LIMITS.md#nonce *)
+  NonceSize* = 12;
+
+  (** Content types. *)
+  ChangeCipherSpec* = 20; Alert* = 21; Handshake* = 22; ApplicationData* = 23;
+
+  NoLimit = 9223372036854775807;       (* LIMITS.md#record *)
+
+TYPE
+  (** Makes records. size: the most bytes one record may hold, content, type
+      and padding together. records: the most records under one key. *)
+  Writer* = RECORD
+    size*, records*: INTEGER;
+    sealer: Aead.Sealer;
+    secured: BOOLEAN
+  END;
+
+  (** Opens records. The fields mean what they do in a Writer. *)
+  Reader* = RECORD
+    size*, records*: INTEGER;
+    opener: Aead.Opener;
+    secured: BOOLEAN
+  END;
+
+(** Wipes the key and makes w a writer without protection and without limits
+    but the protocol's. *)
+PROCEDURE ResetWriter*(VAR w: Writer);
+BEGIN
+  Aead.EndSealing(w.sealer); w.secured := FALSE; w.size := MostSize; w.records := NoLimit
+END ResetWriter;
+
+(** The same for a reader. *)
+PROCEDURE ResetReader*(VAR r: Reader);
+BEGIN
+  Aead.EndOpening(r.opener); r.secured := FALSE; r.size := MostSize; r.records := NoLimit
+END ResetReader;
+
+(** Protects every later record with key, which moves in and is wiped, and
+    nonces made from iv. The count of records starts again at 0. size and
+    records stay. iv is NonceSize bytes, or the call traps. *)
+PROCEDURE ProtectWriter*(VAR w: Writer; VAR key: Aead.Key; iv: ARRAY OF BYTE);
+BEGIN
+  Aead.EndSealing(w.sealer); Aead.StartSealing(w.sealer, key, iv); w.secured := TRUE
+END ProtectWriter;
+
+(** Expects protection of every later record. *)
+PROCEDURE ProtectReader*(VAR r: Reader; VAR key: Aead.Key; iv: ARRAY OF BYTE);
+BEGIN
+  Aead.EndOpening(r.opener); Aead.StartOpening(r.opener, key, iv); r.secured := TRUE
+END ProtectReader;
+
+(** How many records were made under the present key. *)
+PROCEDURE Written*(VAR w: Writer): INTEGER;
+BEGIN RETURN Aead.Sealed(w.sealer) END Written;
+
+(** How many records were opened under the present key. *)
+PROCEDURE Opened*(VAR r: Reader): INTEGER;
+BEGIN RETURN Aead.Opened(r.opener) END Opened;
+
+PROCEDURE Overhead(secured: BOOLEAN; type: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF secured & (type # ChangeCipherSpec) THEN n := 1 + Aead.Overhead ELSE n := 0 END
+  RETURN n
+END Overhead;
+
+(** The length of the record Write makes for count bytes of content. *)
+PROCEDURE Size*(VAR w: Writer; type, count, padding: INTEGER): INTEGER;
+BEGIN RETURN Header + count + padding + Overhead(w.secured, type) END Size;
+
+(* Five bytes: the type, a version that nobody reads, and the length. *)
+PROCEDURE Head(type, version, count: INTEGER; VAR head: ARRAY OF BYTE);
+VAR at: INTEGER; ok: BOOLEAN;
+BEGIN
+  head[0] := type; at := 1;
+  ok := Binary.WriteU16BE(head, at, version) & Binary.WriteU16BE(head, at, count); ASSERT(ok)
+END Head;
+
+(* content, its type and the padding as one text, sealed into record. *)
+PROCEDURE Seal(VAR w: Writer; type: INTEGER; content: ARRAY OF BYTE; count: INTEGER;
+               head: ARRAY OF BYTE; VAR record: ARRAY OF BYTE);
+VAR inner: ARRAY MostSize OF BYTE; ok: BOOLEAN;
+BEGIN
+  ok := Bytes.Copy(content, 0, LEN(content), inner, 0); ASSERT(ok);
+  inner[LEN(content)] := type;
+  Aead.Seal(w.sealer, WINDOW(inner, 0, count), head, record);
+  SYSTEM.WIPE(inner)
+END Seal;
+
+(** Appends one record with content of a type to dst, from used on. Padding
+    is a number of zero bytes to hide the content's length behind. Only a
+    protected record can have any.
+
+    The version in the header is 0301 hexadecimal in a record without
+    protection when first is TRUE, for the first ClientHello (RFC 8446 5.1),
+    and otherwise 0303. A ChangeCipherSpec is never protected (RFC 8446 5).
+
+    InvalidArgument: another type, application data or padding without
+    protection, content and padding beyond size, no content where the protocol
+    forbids that, or used outside dst. Exhausted:
+    this key has made as many records as it may. NoSpace: dst is too short.
+    Each leaves dst, used and the key's count as they were. *)
+PROCEDURE Write*(VAR w: Writer; type: INTEGER; content: ARRAY OF BYTE; padding: INTEGER;
+                 first: BOOLEAN; VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+VAR head: ARRAY Header OF BYTE; status, count, whole, version, outer, at: INTEGER; hidden, ok: BOOLEAN;
+BEGIN
+  hidden := w.secured & (type # ChangeCipherSpec); status := S.Ok;
+  IF (type < ChangeCipherSpec) OR (type > ApplicationData) OR (padding < 0) OR (padding > MaxContent)
+    OR (LEN(content) > MaxContent) OR (LEN(content) = 0) & (~hidden OR (type # ApplicationData))
+    OR (padding > 0) & ~hidden OR ~hidden & (type = ApplicationData)
+    OR (w.size < LeastSize) OR (w.size > MostSize) OR (w.records < 0)
+    OR (used < 0) OR (used > LEN(dst)) OR (LEN(content) + padding + 1 > w.size) THEN
+    status := S.InvalidArgument
+  ELSIF hidden & (Aead.Sealed(w.sealer) >= w.records) THEN status := S.Exhausted
+  ELSE
+    count := LEN(content) + padding + Overhead(w.secured, type); whole := Header + count;
+    IF LEN(dst) - used < whole THEN status := S.NoSpace
+    ELSE
+      IF first & ~hidden THEN version := 301H ELSE version := 303H END;
+      IF hidden THEN outer := ApplicationData ELSE outer := type END;     (* the real type is inside *)
+      Head(outer, version, count, head); at := used;
+      ok := Buf.Append(dst, at, head);
+      IF hidden THEN Seal(w, type, content, count - Aead.Overhead, head, WINDOW(dst, at, count))
+      ELSE ok := ok & Buf.Append(dst, at, content)
+      END;
+      ASSERT(ok); used := used + whole
+    END
+  END
+  RETURN status
+END Write;
+
+(** How long the record is that begins with the bytes of start: size gets the
+    length of all of it, header included, or Header while fewer bytes than
+    that are there. The header is judged as soon as it is whole, before the
+    rest has arrived. The version in it means nothing (RFC 8446 5.1).
+
+    Unexpected: a type that cannot come now. Overflow: too long. Each leaves
+    size as it was. *)
+PROCEDURE Need*(VAR r: Reader; start: ARRAY OF BYTE; VAR size: INTEGER): INTEGER;
+VAR status, type, count, at, most: INTEGER; ok: BOOLEAN;
+BEGIN
+  status := S.Ok;
+  IF LEN(start) < Header THEN size := Header
+  ELSE
+    type := start[0]; at := 3; ok := Binary.ReadU16BE(start, at, count); ASSERT(ok);
+    most := MaxContent;
+    IF r.secured & (type = ApplicationData) THEN most := MaxRecord - Header END;
+    IF (type < ChangeCipherSpec) OR (type > ApplicationData)
+      OR r.secured & ((type = Alert) OR (type = Handshake)) OR ~r.secured & (type = ApplicationData)
+      OR (count = 0) THEN status := S.Unexpected
+    ELSIF count > most THEN status := S.Overflow
+    ELSE size := Header + count
+    END
+  END
+  RETURN status
+END Need;
+
+PROCEDURE Clear(VAR a: ARRAY OF BYTE);
+BEGIN SYSTEM.WIPE(a) END Clear;
+
+(* The length and the type of the content of inner, whose padding is zeros.
+   Every byte is looked at the same way. *)
+PROCEDURE Unpad(inner: ARRAY OF BYTE; VAR type, count: INTEGER);
+VAR i, mask, last, kind: INTEGER;
+BEGIN
+  last := 0; kind := 0;
+  FOR i := 0 TO LEN(inner) - 1 DO
+    mask := W.Mask(W.Xor(W.IsZero(inner[i]), 1));   (* all ones where the byte is not zero *)
+    last := W.Select(mask, i, last); kind := W.Select(mask, inner[i], kind)
+  END;
+  type := kind; count := last
+END Unpad;
+
+(** Opens a whole record, as long as Need said, into the front of plain: count
+    bytes of a type. A protected record may need LEN(record) bytes of plain,
+    and MostSize bytes are always enough.
+
+    Statuses: those of Need; BadRecord, when the record was changed or is not
+    the next one; Overflow, when more than size was in it; Unexpected, when
+    nothing or a forbidden type was in it; Exhausted. After every one of them
+    type and count are 0 and plain holds nothing of the record. NoSpace and
+    InvalidArgument change nothing at all: plain is too short, or record is
+    not one whole record. Only a record that opens is counted. *)
+PROCEDURE Read*(VAR r: Reader; record: ARRAY OF BYTE; VAR plain: ARRAY OF BYTE;
+                VAR type, count: INTEGER): INTEGER;
+VAR status, whole, inner: INTEGER; ok: BOOLEAN;
+BEGIN
+  whole := 0; status := Need(r, record, whole);
+  IF (LEN(record) < Header) OR (status = S.Ok) & (whole # LEN(record)) THEN status := S.InvalidArgument
+  ELSIF status # S.Ok THEN type := 0; count := 0
+  ELSIF ~r.secured OR (record[0] = ChangeCipherSpec) THEN
+    IF whole - Header > LEN(plain) THEN status := S.NoSpace
+    ELSIF (record[0] = ChangeCipherSpec) & ((whole # Header + 1) OR (record[Header] # 1)) THEN
+      status := S.Unexpected; type := 0; count := 0
+    ELSE
+      type := record[0]; count := whole - Header;
+      ok := Bytes.Copy(record, Header, count, plain, 0); ASSERT(ok)
+    END
+  ELSE
+    inner := whole - Header - Aead.Overhead;
+    IF inner <= 0 THEN status := S.BadRecord
+    ELSIF inner > r.size THEN status := S.Overflow
+    ELSIF inner > LEN(plain) THEN status := S.NoSpace
+    ELSIF Aead.Opened(r.opener) >= r.records THEN status := S.Exhausted
+    ELSIF ~Aead.Open(r.opener, WINDOW(record, Header, whole - Header), WINDOW(record, 0, Header),
+                     WINDOW(plain, 0, inner)) THEN status := S.BadRecord
+    ELSE
+      Unpad(WINDOW(plain, 0, inner), type, count);
+      IF (type < Alert) OR (type > ApplicationData) OR (count = 0) & (type # ApplicationData) THEN
+        Clear(WINDOW(plain, 0, inner)); status := S.Unexpected
+      END
+    END;
+    IF (status # S.Ok) & (status # S.NoSpace) THEN type := 0; count := 0 END
+  END
+  RETURN status
+END Read;
+
+END TLS.Records.

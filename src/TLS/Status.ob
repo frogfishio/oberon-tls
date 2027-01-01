@@ -1,0 +1,78 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+
+(** What the calls of this package answer, and the alert each failure sends.
+    One list for every layer, so a status means the same wherever it is met.
+    TLS has the same names, for programs that use nothing lower. *)
+MODULE TLS.Status;
+CONST
+  (** Done, or nothing is wrong. *)
+  Ok* = 0;
+
+  (* What to do next. None of these ends a session. *)
+  WantRead* = 1;          (* supply more bytes from the peer *)
+  WantWrite* = 2;         (* drain the bytes that wait to be sent *)
+  NeedShare* = 3;         (* the server asked for a key share of another group *)
+  NeedSecret* = 4;        (* compute the shared secret from the server's share *)
+  NeedPeer* = 5;          (* decide who the peer is, and check its signature *)
+  PeerClosed* = 6;        (* the peer ended its data in order, with close_notify *)
+
+  (* The call was refused and changed nothing. *)
+  NoSpace* = 8;           (* an array is too short *)
+  NotReady* = 9;          (* the session is not at the point where this call belongs *)
+  InvalidArgument* = 10;  (* a parameter that cannot be used *)
+
+  (* The session failed, and answers with the same status from then on. *)
+  Unavailable* = 16;      (* something needed does not exist here *)
+  Truncated* = 17;        (* the transport ended without close_notify *)
+  PeerAlert* = 18;        (* the peer ended the session: TLS.Alert says why *)
+  Malformed* = 19;        (* bytes that do not have the form of what they are *)
+  Unexpected* = 20;       (* a record or message that does not belong here *)
+  BadRecord* = 21;        (* a record that does not decrypt: changed, or out of order *)
+  Overflow* = 22;         (* a record longer than allowed *)
+  Illegal* = 23;          (* a field with a value the client did not allow *)
+  Unsolicited* = 24;      (* an extension the client did not offer *)
+  Missing* = 25;          (* an extension that has to be there *)
+  Version* = 26;          (* the server does not speak TLS 1.3 *)
+  Downgrade* = 27;        (* it does, but somebody kept it from saying so *)
+  BadFinished* = 28;      (* the handshake was changed on its way *)
+  Exhausted* = 29;        (* as many records under one key as are allowed *)
+
+  (* The same, said by whoever decides about the peer. *)
+  BadSignature* = 32;     (* the signature does not hold *)
+  WrongKeyType* = 33;     (* a key of another kind than expected *)
+  WrongKey* = 34;         (* another key than expected *)
+  WrongProtocol* = 35;    (* another application protocol than expected, or none *)
+  NotTrusted* = 36;       (* any other reason not to trust the peer *)
+
+(** Whether status is one that ends a session. *)
+PROCEDURE Failed*(status: INTEGER): BOOLEAN;
+BEGIN RETURN (status >= Unavailable) & (status <= NotTrusted) & ((status <= Exhausted) OR (status >= BadSignature))
+END Failed;
+
+(** The alert that tells the peer about a failure (RFC 8446 6.2), or -1 when
+    there is nothing to tell it. *)
+PROCEDURE AlertFor*(status: INTEGER): INTEGER;
+VAR alert: INTEGER;
+BEGIN
+  CASE status OF
+    Unexpected: alert := 10                       (* unexpected_message *)
+  | BadRecord: alert := 20                        (* bad_record_mac *)
+  | Overflow: alert := 22                         (* record_overflow *)
+  | WrongKey: alert := 42                         (* bad_certificate *)
+  | WrongKeyType: alert := 43                     (* unsupported_certificate *)
+  | NotTrusted: alert := 46                       (* certificate_unknown *)
+  | Illegal, Downgrade: alert := 47               (* illegal_parameter *)
+  | Malformed: alert := 50                        (* decode_error *)
+  | BadFinished, BadSignature: alert := 51        (* decrypt_error *)
+  | Version: alert := 70                          (* protocol_version *)
+  | Unavailable, Exhausted: alert := 80           (* internal_error *)
+  | Missing: alert := 109                         (* missing_extension *)
+  | Unsolicited: alert := 110                     (* unsupported_extension *)
+  | WrongProtocol: alert := 120                   (* no_application_protocol *)
+  ELSE alert := -1
+  END
+  RETURN alert
+END AlertFor;
+
+END TLS.Status.

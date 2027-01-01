@@ -1,0 +1,724 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+
+(** The handshake messages of a TLS 1.3 client (RFC 8446 section 4): written,
+    or read and judged. Reading checks the form of a message and everything
+    that can be checked against the ClientHello it answers. It says nothing
+    about who sent it.
+
+    A message is a range of an array you own, header included, and so are the
+    parts that reading finds. Nothing is copied or allocated. An answer other
+    than Ok leaves every result as it was.
+
+    An Offer is good for the array it was read from and as long as that keeps
+    the ClientHello. With another array a call may trap.
+
+    Aliasing: inputs may overlap. What is written must lie clear of them. *)
+MODULE TLS.Messages;
+IMPORT Binary, Buf, Bytes, Schedule := TLS.Schedule, S := TLS.Status;
+
+CONST
+  (** Handshake types. *)
+  ClientHello* = 1; ServerHello* = 2; NewSessionTicket* = 4; EncryptedExtensions* = 8;
+  Certificate* = 11; CertificateRequest* = 13; CertificateVerify* = 15; Finished* = 20; KeyUpdate* = 24;
+  (** The bytes before a message's body: its type and a length. LIMITS.md#wire *)
+  Header* = 4;
+
+  (** Groups for the key exchange. *)
+  Secp256r1* = 17H; Secp384r1* = 18H; X25519* = 1DH;
+  (** Signature schemes. *)
+  EcdsaSecp256r1Sha256* = 403H; EcdsaSecp384r1Sha384* = 503H;
+  RsaPssRsaeSha256* = 804H; RsaPssRsaeSha384* = 805H; RsaPssRsaeSha512* = 806H; Ed25519* = 807H;
+
+  (** The length of a ClientHello's random, and of the longest session
+      identifier. LIMITS.md#wire *)
+  RandomSize* = 32;
+  (** The longest host name. LIMITS.md#names *)
+  MaxName* = 253;
+  (** The longest name of an application protocol. LIMITS.md#names *)
+  MaxProtocol* = 255;
+  (** The bytes of SignedContent with the longest digest. LIMITS.md#wire *)
+  MaxSigned* = 64 + 34 + Schedule.MaxHash;
+
+  (* Extensions. *)
+  ServerName = 0; StatusRequest = 5; Groups = 10; Schemes = 13; Protocols = 16; Timestamps = 18;
+  RawKeys = 20; Padding = 21; RecordSize = 28; Ticket = 35; EarlyData = 42; Versions = 43; Cookie = 44;
+  PskModes = 45; Authorities = 47; CertificateSchemes = 50; KeyShare = 51;
+  Renegotiation = 0FF01H; Other = 63;      (* Other stands for Renegotiation in a set *)
+  Tls13 = 304H; Tls12 = 303H;
+  Short = 2; Long = 3;                 (* the bytes that a length is written in. LIMITS.md#wire *)
+  RawPublicKey = 2;
+
+TYPE
+  (** What a ClientHello offers. *)
+  Offer* = RECORD
+    random*, session*: Bytes.Range;
+    suites, groups, schemes, shares, protocols, rawKeys: Bytes.Range;
+    cookie*: BOOLEAN;                     (* it answers a HelloRetryRequest *)
+    kinds: SET
+  END;
+
+  (** What a ServerHello says, or a HelloRetryRequest, when retry is TRUE.
+      group is 0 when a HelloRetryRequest asks for no other share. *)
+  Hello* = RECORD
+    retry*: BOOLEAN;
+    suite*, group*: INTEGER;
+    share*, cookie*: Bytes.Range
+  END;
+
+  (** What EncryptedExtensions settle. protocol is empty when none was chosen.
+      size is the server's record size limit, or 0. rawKey: the certificate
+      will be a bare public key (RFC 7250). *)
+  Agreed* = RECORD
+    protocol*: Bytes.Range;
+    size*: INTEGER;
+    rawKey*: BOOLEAN
+  END;
+
+  Bitmap = ARRAY 1024 OF SET;     (* one bit for every extension there can be. LIMITS.md#wire *)
+
+VAR
+  retryRandom: ARRAY RandomSize OF BYTE;    (* RFC 8446 4.1.3 *)
+
+(* --- reading ------------------------------------------------------------- *)
+
+(* The number in the next width bytes of left. *)
+PROCEDURE Number(data: ARRAY OF BYTE; VAR left: Bytes.Range; width: INTEGER; VAR value: INTEGER): BOOLEAN;
+VAR part: Bytes.Range; i, n: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := Bytes.Take(left, width, part) = Bytes.Ready;
+  IF ok THEN
+    n := 0; FOR i := part.start TO part.start + width - 1 DO n := n * 256 + data[i] END; value := n
+  END
+  RETURN ok
+END Number;
+
+(* The vector that begins left, with its length in width bytes. *)
+PROCEDURE Vector(data: ARRAY OF BYTE; VAR left: Bytes.Range; width: INTEGER; VAR part: Bytes.Range): BOOLEAN;
+VAR n: INTEGER;
+BEGIN RETURN Number(data, left, width, n) & (Bytes.Take(left, n, part) = Bytes.Ready) END Vector;
+
+(* The one vector that fills all of whole. *)
+PROCEDURE Only(data: ARRAY OF BYTE; whole: Bytes.Range; width: INTEGER; VAR part: Bytes.Range): BOOLEAN;
+VAR left: Bytes.Range;
+BEGIN left := whole RETURN Vector(data, left, width, part) & (left.count = 0) END Only;
+
+(* The next extension of a list. *)
+PROCEDURE NextExtension(data: ARRAY OF BYTE; VAR left: Bytes.Range; VAR kind: INTEGER; VAR body: Bytes.Range): BOOLEAN;
+BEGIN RETURN Number(data, left, 2, kind) & Vector(data, left, 2, body) END NextExtension;
+
+(* Where an extension this client knows stands in a set, or -1. *)
+PROCEDURE Known(kind: INTEGER): INTEGER;
+VAR bit: INTEGER;
+BEGIN
+  IF kind = Renegotiation THEN bit := Other
+  ELSIF (kind = ServerName) OR (kind = StatusRequest) OR (kind = Groups) OR (kind = Schemes) OR (kind = Protocols)
+    OR (kind = Timestamps) OR (kind = RawKeys) OR (kind = Padding) OR (kind = RecordSize) OR (kind = Ticket)
+    OR (kind = Versions) OR (kind = PskModes) OR (kind = Authorities) OR (kind = CertificateSchemes)
+    OR (kind = Cookie) OR (kind = KeyShare) THEN bit := kind
+  ELSE bit := -1
+  END
+  RETURN bit
+END Known;
+
+(* What is wrong with an extension in an answer: twice, not offered, or
+   offered but not at home in this message. seen gathers them. *)
+PROCEDURE Judge(kind: INTEGER; offer: Offer; here: SET; VAR seen: SET): INTEGER;
+VAR status, bit: INTEGER;
+BEGIN
+  bit := Known(kind);
+  IF (bit < 0) OR ~(bit IN offer.kinds) THEN status := S.Unsolicited
+  ELSIF ~(bit IN here) OR (bit IN seen) THEN status := S.Illegal
+  ELSE status := S.Ok; INCL(seen, bit)
+  END
+  RETURN status
+END Judge;
+
+(* Whether a list of numbers of two bytes has value. *)
+PROCEDURE Lists(data: ARRAY OF BYTE; list: Bytes.Range; value: INTEGER): BOOLEAN;
+VAR left: Bytes.Range; n: INTEGER; found: BOOLEAN;
+BEGIN
+  left := list; found := FALSE;
+  WHILE ~found & Number(data, left, 2, n) DO found := n = value END
+  RETURN found
+END Lists;
+
+(* A list of at least one number of two bytes that fills body. *)
+PROCEDURE Pairs(data: ARRAY OF BYTE; body: Bytes.Range; VAR list: Bytes.Range): BOOLEAN;
+BEGIN RETURN Only(data, body, 2, list) & (list.count > 0) & ~ODD(list.count) END Pairs;
+
+(** The type and length of the message that begins with the bytes of start:
+    size counts the header too, and is Header while there are fewer bytes than
+    that, with type 0. *)
+PROCEDURE Need*(start: ARRAY OF BYTE; VAR type, size: INTEGER);
+VAR left: Bytes.Range; n: INTEGER; ok: BOOLEAN;
+BEGIN
+  type := 0; size := Header;
+  IF LEN(start) >= Header THEN
+    left.start := 1; left.count := 3; ok := Number(start, left, 3, n); ASSERT(ok);      (* LIMITS.md#wire *)
+    type := start[0]; size := Header + n
+  END
+END Need;
+
+(* The body of a message that has to be of a type and complete. *)
+PROCEDURE Body(data: ARRAY OF BYTE; message: Bytes.Range; type: INTEGER; VAR body: Bytes.Range): INTEGER;
+VAR left: Bytes.Range; n: INTEGER; status: INTEGER;
+BEGIN
+  left := message;
+  IF ~Bytes.ValidRange(LEN(data), message.start, message.count) THEN status := S.InvalidArgument
+  ELSIF ~Number(data, left, 1, n) THEN status := S.Malformed
+  ELSIF n # type THEN status := S.Unexpected
+  ELSIF ~Only(data, left, 3, body) THEN status := S.Malformed
+  ELSE status := S.Ok
+  END
+  RETURN status
+END Body;
+
+(* The group and share that begin left. *)
+PROCEDURE NextShare(data: ARRAY OF BYTE; VAR left: Bytes.Range; VAR group: INTEGER; VAR share: Bytes.Range): BOOLEAN;
+BEGIN RETURN Number(data, left, 2, group) & Vector(data, left, 2, share) & (share.count > 0) END NextShare;
+
+PROCEDURE Shared(data: ARRAY OF BYTE; shares: Bytes.Range; group: INTEGER): BOOLEAN;
+VAR left, share: Bytes.Range; n: INTEGER; found: BOOLEAN;
+BEGIN
+  left := shares; found := FALSE;
+  WHILE ~found & NextShare(data, left, n, share) DO found := n = group END
+  RETURN found
+END Shared;
+
+(* Names of protocols, each with its length in one byte, none of them empty. *)
+PROCEDURE ValidProtocols(data: ARRAY OF BYTE; list: Bytes.Range): BOOLEAN;
+VAR left, name: Bytes.Range; ok: BOOLEAN;
+BEGIN
+  left := list; ok := TRUE;
+  WHILE ok & (left.count > 0) DO ok := Vector(data, left, 1, name) & (name.count > 0) END
+  RETURN ok & (list.count > 0)
+END ValidProtocols;
+
+PROCEDURE Same(data: ARRAY OF BYTE; a, b: Bytes.Range): BOOLEAN;
+BEGIN RETURN Bytes.Equal(WINDOW(data, a.start, a.count), WINDOW(data, b.start, b.count)) END Same;
+
+PROCEDURE OffersProtocol(data: ARRAY OF BYTE; list, wanted: Bytes.Range): BOOLEAN;
+VAR left, name: Bytes.Range; found: BOOLEAN;
+BEGIN
+  left := list; found := FALSE;
+  WHILE ~found & Vector(data, left, 1, name) DO found := Same(data, name, wanted) END
+  RETURN found
+END OffersProtocol;
+
+(* One extension of a ClientHello. *)
+PROCEDURE Offered(data: ARRAY OF BYTE; kind: INTEGER; body: Bytes.Range; VAR o: Offer): BOOLEAN;
+VAR list, left, share: Bytes.Range; bit, n: INTEGER; ok: BOOLEAN;
+BEGIN
+  bit := Known(kind); ok := bit >= 0;
+  IF ok THEN ok := ~(bit IN o.kinds); INCL(o.kinds, bit) END;
+  IF ~ok THEN
+  ELSIF kind = Versions THEN
+    ok := Only(data, body, 1, list) & (list.count = 2) & Lists(data, list, Tls13)
+  ELSIF kind = Groups THEN ok := Pairs(data, body, o.groups)
+  ELSIF kind = Schemes THEN ok := Pairs(data, body, o.schemes)
+  ELSIF kind = Protocols THEN ok := Only(data, body, 2, o.protocols) & ValidProtocols(data, o.protocols)
+  ELSIF kind = RawKeys THEN ok := Only(data, body, 1, o.rawKeys) & (o.rawKeys.count > 0)
+  ELSIF kind = RecordSize THEN
+    left := body; ok := Number(data, left, 2, n) & (left.count = 0) & (n = 16385)      (* LIMITS.md#record *)
+  ELSIF kind = KeyShare THEN
+    ok := Only(data, body, 2, o.shares); left := o.shares;
+    WHILE ok & (left.count > 0) DO
+      ok := NextShare(data, left, n, share);
+      list.start := o.shares.start; list.count := share.start - 4 - list.start;
+      ok := ok & ~Shared(data, list, n)       (* a group once only *)
+    END
+  END
+  RETURN ok
+END Offered;
+
+(* Every share is of a group that is offered. *)
+PROCEDURE SharesFit(data: ARRAY OF BYTE; o: Offer): BOOLEAN;
+VAR left, share: Bytes.Range; n: INTEGER; ok: BOOLEAN;
+BEGIN
+  left := o.shares; ok := TRUE;
+  WHILE ok & NextShare(data, left, n, share) DO ok := Lists(data, o.groups, n) END
+  RETURN ok
+END SharesFit;
+
+PROCEDURE SuitesFit(data: ARRAY OF BYTE; suites: Bytes.Range): BOOLEAN;
+VAR left: Bytes.Range; n: INTEGER; ok: BOOLEAN;
+BEGIN
+  left := suites; ok := (suites.count > 0) & ~ODD(suites.count);
+  WHILE ok & Number(data, left, 2, n) DO ok := Schedule.Supported(n) END
+  RETURN ok
+END SuitesFit;
+
+(** Reads the ClientHello of this client. Anything in it that the other
+    procedures could not follow up is an InvalidArgument: another version than
+    TLS 1.3 alone, a suite that Schedule does not have, a pre-shared key, early
+    data, an unknown extension, a record size limit below 16385, no shares or
+    schemes. So is a message of another form. *)
+PROCEDURE ReadClientHello*(data: ARRAY OF BYTE; message: Bytes.Range; VAR offer: Offer): INTEGER;
+VAR o: Offer; left, compression, list, body: Bytes.Range; n, kind: INTEGER; ok: BOOLEAN; status: INTEGER;
+BEGIN
+  o.kinds := {}; o.protocols.start := 0; o.protocols.count := 0; o.rawKeys := o.protocols;
+  ok := (Body(data, message, ClientHello, left) = S.Ok)
+    & Number(data, left, 2, n) & (n = Tls12)
+    & (Bytes.Take(left, RandomSize, o.random) = Bytes.Ready)
+    & Vector(data, left, 1, o.session) & (o.session.count <= RandomSize)
+    & Vector(data, left, 2, o.suites) & SuitesFit(data, o.suites)
+    & Vector(data, left, 1, compression) & (compression.count = 1) & (data[compression.start] = 0)
+    & Only(data, left, 2, list);
+  WHILE ok & (list.count > 0) DO
+    ok := NextExtension(data, list, kind, body) & Offered(data, kind, body, o)
+  END;
+  IF ok & ({Versions, Groups, Schemes, KeyShare} * o.kinds = {Versions, Groups, Schemes, KeyShare}) & SharesFit(data, o)
+  THEN o.cookie := Cookie IN o.kinds; offer := o; status := S.Ok
+  ELSE status := S.InvalidArgument
+  END
+  RETURN status
+END ReadClientHello;
+
+(* The version a ServerHello settles on, or 0 when it does not say. *)
+PROCEDURE Chosen(data: ARRAY OF BYTE; list: Bytes.Range; VAR version: INTEGER): BOOLEAN;
+VAR left, body: Bytes.Range; kind: INTEGER; ok: BOOLEAN;
+BEGIN
+  left := list; ok := TRUE; version := 0;
+  WHILE ok & (left.count > 0) DO
+    ok := NextExtension(data, left, kind, body);
+    IF ok & (kind = Versions) THEN ok := Number(data, body, 2, version) & (body.count = 0) END
+  END
+  RETURN ok
+END Chosen;
+
+(* The end of the random of a server that knows TLS 1.3 and settles on less:
+   "DOWNGRD" and 1 or 0 (RFC 8446 4.1.3). LIMITS.md#wire *)
+PROCEDURE Lowered(data: ARRAY OF BYTE; random: Bytes.Range): BOOLEAN;
+BEGIN
+  RETURN Bytes.Equal(WINDOW(data, random.start + RandomSize - 8, 7), "DOWNGRD"::bytes)
+         & (data[random.start + RandomSize - 1] <= 1)
+END Lowered;
+
+(** Reads a ServerHello or a HelloRetryRequest that answers offer.
+
+    Version: the server settles on an older version. Downgrade: it does, with
+    the mark of a server that knows TLS 1.3, so somebody changed the
+    ClientHello. Illegal: a version, suite, session identifier, group or
+    extension that offer does not allow, an extension twice, or a retry that
+    asks for nothing new. Unsolicited: an extension that was not offered.
+    Missing: no key share. Malformed, Unexpected, InvalidArgument. *)
+PROCEDURE ReadServerHello*(data: ARRAY OF BYTE; message: Bytes.Range; offer: Offer; VAR hello: Hello): INTEGER;
+VAR h: Hello; left, random, session, list, body: Bytes.Range; status, legacy, version, compression, kind: INTEGER;
+    here, seen: SET;
+BEGIN
+  h.group := 0; h.share.start := 0; h.share.count := 0; h.cookie := h.share;
+  status := Body(data, message, ServerHello, left);
+  IF status # S.Ok THEN
+  ELSIF ~(Number(data, left, 2, legacy) & (Bytes.Take(left, RandomSize, random) = Bytes.Ready)
+      & Vector(data, left, 1, session) & (session.count <= RandomSize)
+      & Number(data, left, 2, h.suite) & Number(data, left, 1, compression)) THEN status := S.Malformed
+  ELSE
+    list := left;                          (* before TLS 1.3 there may be no list *)
+    IF (left.count > 0) & ~Only(data, left, 2, list) OR ~Chosen(data, list, version) THEN status := S.Malformed
+    ELSIF version = 0 THEN
+      IF Lowered(data, random) THEN status := S.Downgrade ELSE status := S.Version END
+    ELSIF (version # Tls13) OR (legacy # Tls12) OR (compression # 0) OR ~Same(data, session, offer.session)
+      OR ~Lists(data, offer.suites, h.suite) THEN status := S.Illegal
+    ELSE
+      h.retry := Bytes.Equal(WINDOW(data, random.start, random.count), retryRandom);
+      here := {Versions, KeyShare}; seen := {};
+      WHILE (status = S.Ok) & (list.count > 0) DO
+        IF ~NextExtension(data, list, kind, body) THEN status := S.Malformed
+        ELSIF h.retry & (kind = Cookie) THEN
+          IF h.cookie.count > 0 THEN status := S.Illegal
+          ELSIF ~Only(data, body, 2, h.cookie) OR (h.cookie.count = 0) THEN status := S.Malformed
+          END
+        ELSE
+          status := Judge(kind, offer, here, seen);
+          IF (status = S.Ok) & (kind = KeyShare)
+            & ~(h.retry & Number(data, body, 2, h.group) & (body.count = 0)
+              OR ~h.retry & NextShare(data, body, h.group, h.share) & (body.count = 0)) THEN status := S.Malformed
+          END
+        END
+      END;
+      IF status # S.Ok THEN
+      ELSIF h.retry THEN
+        IF (h.group = 0) & (h.cookie.count = 0)
+          OR (KeyShare IN seen) & (~Lists(data, offer.groups, h.group) OR Shared(data, offer.shares, h.group)) THEN
+          status := S.Illegal
+        END
+      ELSIF ~(KeyShare IN seen) THEN status := S.Missing
+      ELSIF ~Shared(data, offer.shares, h.group) THEN status := S.Illegal
+      END
+    END
+  END;
+  IF status = S.Ok THEN hello := h END
+  RETURN status
+END ReadServerHello;
+
+(** Reads EncryptedExtensions that answer offer. Illegal: a protocol, record
+    size or kind of certificate that offer does not allow, an extension that
+    belongs elsewhere, or one twice. Unsolicited, Malformed, Unexpected,
+    InvalidArgument. *)
+PROCEDURE ReadEncryptedExtensions*(data: ARRAY OF BYTE; message: Bytes.Range; offer: Offer; VAR agreed: Agreed): INTEGER;
+VAR a: Agreed; body, list, part, names: Bytes.Range; status, kind, n: INTEGER; seen: SET;
+BEGIN
+  a.protocol.start := 0; a.protocol.count := 0; a.size := 0; a.rawKey := FALSE; seen := {};
+  status := Body(data, message, EncryptedExtensions, body);
+  IF (status = S.Ok) & ~Only(data, body, 2, list) THEN status := S.Malformed END;
+  WHILE (status = S.Ok) & (list.count > 0) DO
+    IF ~NextExtension(data, list, kind, part) THEN status := S.Malformed
+    ELSE status := Judge(kind, offer, {ServerName, Groups, Protocols, RawKeys, RecordSize}, seen)
+    END;
+    IF status # S.Ok THEN
+    ELSIF kind = ServerName THEN
+      IF part.count # 0 THEN status := S.Malformed END
+    ELSIF kind = Groups THEN
+      IF ~Pairs(data, part, names) THEN status := S.Malformed END
+    ELSIF kind = Protocols THEN
+      IF ~Only(data, part, 2, names) OR ~Only(data, names, 1, a.protocol) OR (a.protocol.count = 0) THEN status := S.Malformed
+      ELSIF ~OffersProtocol(data, offer.protocols, a.protocol) THEN status := S.Illegal
+      END
+    ELSIF kind = RecordSize THEN
+      IF ~Number(data, part, 2, a.size) OR (part.count # 0) THEN status := S.Malformed
+      ELSIF a.size < 64 THEN status := S.Illegal          (* LIMITS.md#record *)
+      END
+    ELSIF kind = RawKeys THEN
+      IF ~Number(data, part, 1, n) OR (part.count # 0) THEN status := S.Malformed
+      ELSIF Bytes.FindByte(WINDOW(data, offer.rawKeys.start, offer.rawKeys.count), n) < 0 THEN status := S.Illegal
+      ELSE a.rawKey := n = RawPublicKey
+      END
+    END
+  END;
+  IF status = S.Ok THEN agreed := a END
+  RETURN status
+END ReadEncryptedExtensions;
+
+(** Reads a CertificateRequest of a handshake. Illegal: a context, or an
+    extension twice. Missing: no signature schemes. Unknown extensions are
+    passed over, as RFC 8446 4.3.2 has it. Malformed, Unexpected,
+    InvalidArgument. *)
+PROCEDURE ReadCertificateRequest*(data: ARRAY OF BYTE; message: Bytes.Range): INTEGER;
+VAR seen: Bitmap; left, context, list, part, schemes: Bytes.Range; status, kind: INTEGER;
+BEGIN
+  status := Body(data, message, CertificateRequest, left);
+  IF status # S.Ok THEN
+  ELSIF ~Vector(data, left, 1, context) OR ~Only(data, left, 2, list) THEN status := S.Malformed
+  ELSIF context.count > 0 THEN status := S.Illegal
+  END;
+  WHILE (status = S.Ok) & (list.count > 0) DO
+    IF ~NextExtension(data, list, kind, part) THEN status := S.Malformed
+    ELSIF kind MOD 64 IN seen[kind DIV 64] THEN status := S.Illegal
+    ELSE
+      INCL(seen[kind DIV 64], kind MOD 64);
+      IF (kind = Schemes) & ~Pairs(data, part, schemes) THEN status := S.Malformed END
+    END
+  END;
+  IF (status = S.Ok) & ~(Schemes IN seen[0]) THEN status := S.Missing END
+  RETURN status
+END ReadCertificateRequest;
+
+(** Takes the first entry off a list of certificates: certificate is a DER
+    certificate or, with a raw key, a SubjectPublicKeyInfo, and extensions is
+    the list that came with it. FALSE when the list is empty or not of that
+    form, and then nothing changes. *)
+PROCEDURE NextCertificate*(data: ARRAY OF BYTE; VAR list, certificate, extensions: Bytes.Range): BOOLEAN;
+VAR left, one, two: Bytes.Range; ok: BOOLEAN;
+BEGIN
+  left := list;
+  ok := Bytes.ValidRange(LEN(data), list.start, list.count)
+    & Vector(data, left, 3, one) & (one.count > 0) & Vector(data, left, 2, two);
+  IF ok THEN list := left; certificate := one; extensions := two END
+  RETURN ok
+END NextCertificate;
+
+(** Reads the server's Certificate. list gets the entries, for
+    NextCertificate: at least one, the server's own first, and only one when
+    agreed has a raw key. Illegal: a context, a second raw key, an extension
+    that does not belong here or stands twice. Unsolicited: one that was not
+    offered. Malformed: also an empty list, as RFC 8446 4.4.2.4 has it.
+    Unexpected, InvalidArgument. *)
+PROCEDURE ReadCertificate*(data: ARRAY OF BYTE; message: Bytes.Range; offer: Offer; agreed: Agreed;
+                           VAR list: Bytes.Range): INTEGER;
+VAR left, context, all, rest, one, extensions, body: Bytes.Range; status, kind, n: INTEGER; seen: SET;
+BEGIN
+  status := Body(data, message, Certificate, left);
+  IF status # S.Ok THEN
+  ELSIF ~Vector(data, left, 1, context) OR ~Only(data, left, 3, all) OR (all.count = 0) THEN status := S.Malformed
+  ELSIF context.count > 0 THEN status := S.Illegal
+  END;
+  rest := all; n := 0;
+  WHILE (status = S.Ok) & (rest.count > 0) DO
+    IF ~NextCertificate(data, rest, one, extensions) THEN status := S.Malformed
+    ELSE
+      INC(n); seen := {};
+      IF agreed.rawKey & (n > 1) THEN status := S.Illegal END;
+      WHILE (status = S.Ok) & (extensions.count > 0) DO
+        IF ~NextExtension(data, extensions, kind, body) THEN status := S.Malformed
+        ELSE status := Judge(kind, offer, {StatusRequest, Timestamps}, seen)
+        END
+      END
+    END
+  END;
+  IF status = S.Ok THEN list := all END
+  RETURN status
+END ReadCertificate;
+
+(** Reads the server's CertificateVerify. Illegal: a scheme that was not
+    offered, or that TLS 1.3 does not allow here: PKCS #1 v1.5 and SHA-1.
+    Malformed, Unexpected, InvalidArgument. *)
+PROCEDURE ReadCertificateVerify*(data: ARRAY OF BYTE; message: Bytes.Range; offer: Offer;
+                                 VAR scheme: INTEGER; VAR signature: Bytes.Range): INTEGER;
+VAR left, found: Bytes.Range; status, n: INTEGER;
+BEGIN
+  status := Body(data, message, CertificateVerify, left);
+  IF status # S.Ok THEN
+  ELSIF ~Number(data, left, 2, n) OR ~Only(data, left, 2, found) THEN status := S.Malformed
+  ELSIF ~Lists(data, offer.schemes, n) OR (n MOD 256 = 1) OR (n DIV 256 = 2) THEN status := S.Illegal
+  ELSE scheme := n; signature := found
+  END
+  RETURN status
+END ReadCertificateVerify;
+
+(** Reads a Finished message whose verify_data has to have size bytes. *)
+PROCEDURE ReadFinished*(data: ARRAY OF BYTE; message: Bytes.Range; size: INTEGER; VAR verify: Bytes.Range): INTEGER;
+VAR body: Bytes.Range; status: INTEGER;
+BEGIN
+  status := Body(data, message, Finished, body);
+  IF (status = S.Ok) & (body.count # size) THEN status := S.Malformed END;
+  IF status = S.Ok THEN verify := body END
+  RETURN status
+END ReadFinished;
+
+(* --- writing ------------------------------------------------------------- *)
+
+(* Puts the length of what was written since at into the width bytes before it. *)
+PROCEDURE Close(VAR dst: ARRAY OF BYTE; at, used, width: INTEGER): BOOLEAN;
+VAR n, i: INTEGER;
+BEGIN
+  n := used - at;
+  FOR i := at - 1 TO at - width BY -1 DO dst[i] := n MOD 256; n := n DIV 256 END
+  RETURN n = 0
+END Close;
+
+(* Leaves width bytes for a length, and says where what it counts begins. *)
+PROCEDURE Leave(dst: ARRAY OF BYTE; VAR used: INTEGER; width: INTEGER; VAR at: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := LEN(dst) - used >= width; IF ok THEN used := used + width END; at := used
+  RETURN ok
+END Leave;
+
+(* The kind of an extension and room for its length. *)
+PROCEDURE Extension(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; kind: INTEGER; VAR at: INTEGER): BOOLEAN;
+BEGIN RETURN Binary.WriteU16BE(dst, used, kind) & Leave(dst, used, Short, at) END Extension;
+
+(* Whether every number of a list fits in two bytes, and they in a vector. *)
+PROCEDURE Fits(list: ARRAY OF INTEGER): BOOLEAN;
+VAR i: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := (LEN(list) > 0) & (LEN(list) <= 32766);           (* LIMITS.md#wire *)
+  FOR i := 0 TO LEN(list) - 1 DO ok := ok & (list[i] >= 0) & (list[i] <= 65535) END         (* LIMITS.md#wire *)
+  RETURN ok
+END Fits;
+
+PROCEDURE Numbers(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; list: ARRAY OF INTEGER): BOOLEAN;
+VAR i, at: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := Leave(dst, used, Short, at);
+  FOR i := 0 TO LEN(list) - 1 DO ok := ok & Binary.WriteU16BE(dst, used, list[i]) END
+  RETURN ok & Close(dst, at, used, Short)
+END Numbers;
+
+PROCEDURE NumbersExtension(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; kind: INTEGER; list: ARRAY OF INTEGER): BOOLEAN;
+VAR at: INTEGER;
+BEGIN
+  RETURN Extension(dst, used, kind, at) & Numbers(dst, used, list) & Close(dst, at, used, Short)
+END NumbersExtension;
+
+PROCEDURE ShareExtension(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; group: INTEGER; share: ARRAY OF BYTE): BOOLEAN;
+VAR at, list: INTEGER;
+BEGIN
+  RETURN Extension(dst, used, KeyShare, at) & Leave(dst, used, Short, list)
+         & Binary.WriteU16BE(dst, used, group) & Binary.WriteU16BE(dst, used, LEN(share)) & Buf.Append(dst, used, share)
+         & Close(dst, list, used, Short) & Close(dst, at, used, Short)
+END ShareExtension;
+
+(** Whether name can stand in a ClientHello as the server's: a DNS name in
+    ASCII without a final dot, and not an address (RFC 6066 section 3). *)
+PROCEDURE ValidName*(name: ARRAY OF BYTE): BOOLEAN;
+VAR i, c, label: INTEGER; ok, letter: BOOLEAN;
+BEGIN
+  ok := (LEN(name) > 0) & (LEN(name) <= MaxName); letter := FALSE; label := 0; i := 0;
+  WHILE ok & (i < LEN(name)) DO
+    c := name[i];
+    IF c = ORD(".") THEN ok := label > 0; label := 0; letter := FALSE
+    ELSE
+      INC(label);
+      IF (c >= ORD("a")) & (c <= ORD("z")) OR (c >= ORD("A")) & (c <= ORD("Z")) OR (c = ORD("-")) OR (c = ORD("_")) THEN letter := TRUE
+      ELSE ok := (c >= ORD("0")) & (c <= ORD("9"))
+      END;
+      ok := ok & (label <= 63)                (* LIMITS.md#names *)
+    END;
+    INC(i)
+  END
+  RETURN ok & (label > 0) & letter            (* no top-level name is all digits *)
+END ValidName;
+
+(** Appends a protocol's name to a list for WriteClientHello, from used on, as
+    ALPN has it (RFC 7301). InvalidArgument: an empty name or one longer than
+    MaxProtocol, or used outside list. NoSpace. Both leave everything alone. *)
+PROCEDURE AddProtocol*(VAR list: ARRAY OF BYTE; VAR used: INTEGER; name: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER; ok: BOOLEAN;
+BEGIN
+  IF (LEN(name) = 0) OR (LEN(name) > MaxProtocol) OR (used < 0) OR (used > LEN(list)) THEN status := S.InvalidArgument
+  ELSIF LEN(list) - used < 1 + LEN(name) THEN status := S.NoSpace
+  ELSE
+    ok := Binary.WriteU8(list, used, LEN(name)) & Buf.Append(list, used, name); ASSERT(ok); status := S.Ok
+  END
+  RETURN status
+END AddProtocol;
+
+(** Appends a ClientHello for TLS 1.3 alone to dst, from used on. random is
+    RandomSize bytes nobody can guess. session is empty, or RandomSize random
+    bytes for the sake of old middleboxes (RFC 8446 D.4). suites, groups and
+    schemes are lists of the numbers above, best first. share is this client's
+    public key for groups[0]. name is the server's, or empty, protocols a list
+    from AddProtocol, or empty. rawKeys offers to take a bare public key
+    instead of a certificate (RFC 7250). The
+    server may name a record size limit of its own (RFC 8449).
+
+    InvalidArgument when ReadClientHello would refuse what they make. NoSpace.
+    Both leave used as it was, but dst may have changed behind it. *)
+PROCEDURE WriteClientHello*(random, session: ARRAY OF BYTE; suites, groups, schemes: ARRAY OF INTEGER;
+                            share, name, protocols: ARRAY OF BYTE; rawKeys: BOOLEAN;
+                            VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+VAR n, body, list, at, inner, status: INTEGER; ok: BOOLEAN; message: Bytes.Range; offer: Offer;
+BEGIN
+  n := used;
+  IF (used < 0) OR (used > LEN(dst)) OR (LEN(random) # RandomSize) OR (LEN(session) # 0) & (LEN(session) # RandomSize)
+    OR ~Fits(suites) OR ~Fits(groups) OR ~Fits(schemes) OR (LEN(share) = 0) OR (LEN(share) > 65535 - 8)    (* LIMITS.md#wire *)
+    OR (LEN(protocols) > 65533)                                               (* LIMITS.md#wire *)
+    OR (LEN(name) > 0) & ~ValidName(name) THEN status := S.InvalidArgument
+  ELSE
+    ok := Binary.WriteU8(dst, n, ClientHello) & Leave(dst, n, Long, body)
+      & Binary.WriteU16BE(dst, n, Tls12) & Buf.Append(dst, n, random)
+      & Binary.WriteU8(dst, n, LEN(session)) & Buf.Append(dst, n, session)
+      & Numbers(dst, n, suites) & Binary.WriteU16BE(dst, n, 100H) & Leave(dst, n, Short, list);
+    IF LEN(name) > 0 THEN
+      ok := ok & Extension(dst, n, ServerName, at) & Leave(dst, n, Short, inner)
+        & Binary.WriteU8(dst, n, 0) & Binary.WriteU16BE(dst, n, LEN(name)) & Buf.Append(dst, n, name)
+        & Close(dst, inner, n, Short) & Close(dst, at, n, Short)
+    END;
+    ok := ok & Extension(dst, n, Versions, at) & Binary.WriteU8(dst, n, 2) & Binary.WriteU16BE(dst, n, Tls13)
+      & Close(dst, at, n, Short)
+      & NumbersExtension(dst, n, Groups, groups) & NumbersExtension(dst, n, Schemes, schemes)
+      & ShareExtension(dst, n, groups[0], share)
+      & Extension(dst, n, RecordSize, at) & Binary.WriteU16BE(dst, n, 16385) & Close(dst, at, n, Short);      (* LIMITS.md#record *)
+    IF LEN(protocols) > 0 THEN
+      ok := ok & Extension(dst, n, Protocols, at) & Leave(dst, n, Short, inner) & Buf.Append(dst, n, protocols)
+        & Close(dst, inner, n, Short) & Close(dst, at, n, Short)
+    END;
+    IF rawKeys THEN                                                            (* a raw key, or else X.509 *)
+      ok := ok & Extension(dst, n, RawKeys, at) & Binary.WriteU8(dst, n, 2) & Binary.WriteU8(dst, n, RawPublicKey)
+        & Binary.WriteU8(dst, n, 0) & Close(dst, at, n, Short)
+    END;
+    IF ~ok THEN status := S.NoSpace
+    ELSIF ~Close(dst, list, n, Short) OR ~Close(dst, body, n, Long) THEN status := S.InvalidArgument
+    ELSE
+      message.start := used; message.count := n - used;
+      status := ReadClientHello(dst, message, offer);
+      IF status = S.Ok THEN used := n END
+    END
+  END
+  RETURN status
+END WriteClientHello;
+
+(** Appends the ClientHello that answers a HelloRetryRequest to data, from
+    used on: the first one, a range of data, with share as the only key share
+    when hello asks for a group, and with the cookie of hello.
+    InvalidArgument: a first or a hello that cannot be, or no share where one
+    is asked for, or one where none is. NoSpace. Both leave used as it was,
+    but data may have changed behind it. *)
+PROCEDURE WriteSecondHello*(VAR data: ARRAY OF BYTE; first: Bytes.Range; hello: Hello; share: ARRAY OF BYTE;
+                            VAR used: INTEGER): INTEGER;
+VAR offer: Offer; message, left, list, body: Bytes.Range; n, status, start, extensions, at, inner, kind: INTEGER; ok: BOOLEAN;
+BEGIN
+  n := used;
+  IF ReadClientHello(data, first, offer) # S.Ok THEN status := S.InvalidArgument
+  ELSIF (used < first.start + first.count) OR (used > LEN(data)) OR ~hello.retry
+    OR ((LEN(share) > 0) # (hello.group # 0)) OR (LEN(share) > 65535 - 8)       (* LIMITS.md#wire *)
+    OR ~Bytes.ValidRange(used, hello.cookie.start, hello.cookie.count) THEN status := S.InvalidArgument
+  ELSE
+    (* everything up to the extensions stays: compression ends 2 bytes behind the suites *)
+    start := offer.suites.start + offer.suites.count + 2;
+    left.start := first.start; left.count := start - first.start;
+    list.start := start + 2; list.count := first.start + first.count - list.start;
+    ok := (LEN(data) - used >= left.count + 2) & Bytes.Move(data, left.start, left.count, n);
+    IF ok THEN n := n + left.count; ok := Leave(data, n, Short, extensions) END;
+    WHILE ok & (list.count > 0) DO
+      left := list; ok := NextExtension(data, list, kind, body);
+      IF ok & (kind = KeyShare) & (LEN(share) > 0) THEN ok := ShareExtension(data, n, hello.group, share)
+      ELSIF ok & (kind # Padding) THEN
+        left.count := list.start - left.start;
+        ok := (LEN(data) - n >= left.count) & Bytes.Move(data, left.start, left.count, n);
+        IF ok THEN n := n + left.count END
+      END
+    END;
+    IF hello.cookie.count > 0 THEN
+      ok := ok & Extension(data, n, Cookie, at) & Leave(data, n, Short, inner) & (LEN(data) - n >= hello.cookie.count)
+        & Bytes.Move(data, hello.cookie.start, hello.cookie.count, n);
+      IF ok THEN n := n + hello.cookie.count; ok := Close(data, inner, n, Short) & Close(data, at, n, Short) END
+    END;
+    IF ~ok THEN status := S.NoSpace
+    ELSIF ~Close(data, extensions, n, Short) OR ~Close(data, used + Header, n, Long) THEN status := S.InvalidArgument
+    ELSE
+      message.start := used; message.count := n - used;
+      status := ReadClientHello(data, message, offer);
+      IF status = S.Ok THEN used := n END
+    END
+  END
+  RETURN status
+END WriteSecondHello;
+
+(** Appends a Finished message around verify, from used on. NoSpace and
+    InvalidArgument leave everything alone. *)
+PROCEDURE WriteFinished*(verify: ARRAY OF BYTE; VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+VAR status: INTEGER; ok: BOOLEAN;
+BEGIN
+  IF (used < 0) OR (used > LEN(dst)) OR (LEN(verify) > Schedule.MaxHash) THEN status := S.InvalidArgument
+  ELSIF LEN(dst) - used < Header + LEN(verify) THEN status := S.NoSpace
+  ELSE
+    ok := Binary.WriteU8(dst, used, Finished) & Binary.WriteU8(dst, used, 0) & Binary.WriteU16BE(dst, used, LEN(verify))
+      & Buf.Append(dst, used, verify);
+    ASSERT(ok); status := S.Ok
+  END
+  RETURN status
+END WriteFinished;
+
+(** Appends the bytes that the server's CertificateVerify signs (RFC 8446
+    4.4.3), from used on: digest is the transcript's through Certificate.
+    NoSpace and InvalidArgument leave everything alone. *)
+PROCEDURE SignedContent*(digest: ARRAY OF BYTE; VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+VAR status, i: INTEGER; ok: BOOLEAN;
+BEGIN
+  IF (used < 0) OR (used > LEN(dst)) OR (LEN(digest) > Schedule.MaxHash) THEN status := S.InvalidArgument
+  ELSIF LEN(dst) - used < MaxSigned - Schedule.MaxHash + LEN(digest) THEN status := S.NoSpace
+  ELSE
+    ok := TRUE;
+    FOR i := 1 TO 64 DO ok := ok & Binary.WriteU8(dst, used, 20H) END;          (* LIMITS.md#wire *)
+    ok := ok & Buf.Append(dst, used, "TLS 1.3, server CertificateVerify\0"::bytes) & Buf.Append(dst, used, digest);
+    ASSERT(ok); status := S.Ok
+  END
+  RETURN status
+END SignedContent;
+
+PROCEDURE Hex(from: INTEGER; hex: ARRAY OF BYTE);
+VAR i, value: INTEGER;
+BEGIN
+  value := 0;
+  FOR i := 0 TO LEN(hex) - 1 DO
+    value := value MOD 16 * 16 + Bytes.FindByte("0123456789abcdef"::bytes, hex[i]);
+    IF ODD(i) THEN retryRandom[from + i DIV 2] := value END
+  END
+END Hex;
+
+BEGIN
+  Hex(0, "cf21ad74e59a6111be1d8c021e65b891"::bytes); Hex(16, "c2a211167abb8c5e079e09e2c8a8339c"::bytes)
+END TLS.Messages.

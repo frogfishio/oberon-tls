@@ -1,0 +1,28 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+
+(* What the generated modules fill in: the parts of a known connection. *)
+MODULE Trace;
+IMPORT Check;
+
+TYPE
+  Direction* = RECORD secret*, key*, iv*: Check.Data END;
+
+  (* One trace of RFC 8448. Empty where the RFC has none. *)
+  Published* = RECORD
+    hello*, second*, helloRecord*, retry*, retryRecord*, serverHello*, shared*,
+    extensions*, request*, certificate*, verify*, finished*,
+    answer*, answerRecord*, flight*, signed*, whole*: Check.Data;
+    serverHandshake*, clientHandshake*, serverData*, clientData*, next*: Direction;
+    ticket*, ticketRecord*, clientSays*, clientRecord*, serverSays*, serverRecord*, clientClose*, serverClose*,
+    exporter*, exporterLong*: Check.Data
+  END;
+
+  (* One connection to another implementation's server. *)
+  Recorded* = RECORD
+    hello*, random*, share*, session*, retryShare*, second*, shared*, flight*, later*,
+    clientHandshake*, serverHandshake*, clientData*, serverData*, exporter*,
+    signature*, content*, answer*: Check.Data
+  END;
+
+END Trace.

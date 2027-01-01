@@ -1,0 +1,283 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+
+(* Every layer and the whole session against connections that others made: the
+   traces of RFC 8448, and recordings of OpenSSL's server. *)
+MODULE Replay;
+IMPORT TLS, Bytes, Hkdf := Crypto.Hkdf, Hash := Crypto.Hash, R := TLS.Records, K := TLS.Schedule, M := TLS.Messages,
+  Check, Trace, Published, Recorded;
+
+CONST Aes128 = K.Aes128GcmSha256;
+
+VAR
+  t: Trace.Published; c: Trace.Recorded;
+  s: TLS.Session; work: ARRAY 20000 OF BYTE; out, wire: ARRAY 40000 OF BYTE;
+  plain: ARRAY R.MostSize OF BYTE;
+
+PROCEDURE Is(got: ARRAY OF BYTE; d: Check.Data; name, what: ARRAY OF BYTE);
+BEGIN Check.That(Check.Equal(got, d), name, what) END Is;
+
+(* --- the key schedule ------------------------------------------------------- *)
+
+PROCEDURE Expanded(d: Trace.Direction; name: ARRAY OF BYTE);
+VAR prk: Hkdf.Prk; key: ARRAY 16 OF BYTE; iv: ARRAY 12 OF BYTE;
+BEGIN
+  Hkdf.FromKey(prk, Hash.Sha256, WINDOW(d.secret.bytes, 0, 32));
+  K.ExpandLabel(prk, "key"::bytes, ""::bytes, key); Is(key, d.key, name, "key"::bytes);
+  K.ExpandLabel(prk, "iv"::bytes, ""::bytes, iv); Is(iv, d.iv, name, "iv"::bytes); Hkdf.Wipe(prk)
+END Expanded;
+
+(* Whether two secrets are one: they make the same verify_data. *)
+PROCEDURE SameSecret(VAR a: K.Traffic; d: Check.Data; name, what: ARRAY OF BYTE);
+VAR b: K.Traffic; x, y: ARRAY 32 OF BYTE;
+BEGIN
+  K.Load(b, Aes128, WINDOW(d.bytes, 0, d.used)); K.Finished(a, "x"::bytes, x); K.Finished(b, "x"::bytes, y);
+  Check.That(Bytes.Equal(x, y), name, what); K.Wipe(b)
+END SameSecret;
+
+PROCEDURE AddData(VAR h: K.Transcript; d: Check.Data);
+BEGIN K.Add(h, WINDOW(d.bytes, 0, d.used)) END AddData;
+
+PROCEDURE Schedule(name: ARRAY OF BYTE);
+VAR h: K.Transcript; k: K.Keys; client, server, dataClient, dataServer: K.Traffic; e: K.Exporter;
+    digest, key: ARRAY 32 OF BYTE; long: ARRAY 77 OF BYTE; n: INTEGER;
+BEGIN
+  K.Begin(h); AddData(h, t.hello);
+  IF t.second.used > 0 THEN K.Choose(h, Aes128); K.Retry(h); AddData(h, t.retry); AddData(h, t.second) END;
+  AddData(h, t.serverHello); K.Choose(h, Aes128); K.Digest(h, digest);
+  K.Start(k, Aes128); K.Agree(k, WINDOW(t.shared.bytes, 0, t.shared.used), digest, client, server);
+  SameSecret(client, t.clientHandshake.secret, name, "the client's handshake secret"::bytes);
+  SameSecret(server, t.serverHandshake.secret, name, "the server's handshake secret"::bytes);
+  AddData(h, t.extensions); AddData(h, t.request); AddData(h, t.certificate); K.Digest(h, digest);
+  Is(digest, t.signed, name, "the digest that is signed"::bytes);
+  AddData(h, t.verify); K.Digest(h, digest);
+  Check.That(K.CheckFinished(server, digest, WINDOW(t.finished.bytes, 4, 32)), name, "the server's Finished"::bytes);
+  Check.That(~K.CheckFinished(client, digest, WINDOW(t.finished.bytes, 4, 32)), name, "the other side's secret"::bytes);
+  Check.That(~K.CheckFinished(server, digest, WINDOW(t.finished.bytes, 4, 31)), name, "a short Finished"::bytes);
+  AddData(h, t.finished); K.Digest(h, digest); Is(digest, t.whole, name, "the digest of the handshake"::bytes);
+  K.Finish(k, digest, dataClient, dataServer, e);
+  SameSecret(dataClient, t.clientData.secret, name, "the client's secret"::bytes);
+  SameSecret(dataServer, t.serverData.secret, name, "the server's secret"::bytes);
+  IF t.answer.used > 36 THEN K.Add(h, WINDOW(t.answer.bytes, 0, t.answer.used - 36)) END;
+  K.Digest(h, digest); K.Finished(client, digest, key);
+  Check.That(Bytes.Equal(key, WINDOW(t.answer.bytes, t.answer.used - 32, 32)), name, "the client's Finished"::bytes);
+  K.Export(e, "EXPORTER-Channel-Binding"::bytes, ""::bytes, key); Is(key, t.exporter, name, "exported"::bytes);
+  K.Export(e, "a label"::bytes, "a context"::bytes, long); Is(long, t.exporterLong, name, "exported, longer"::bytes);
+  K.Update(dataServer); SameSecret(dataServer, t.next.secret, name, "the secret after an update"::bytes);
+  Expanded(t.serverHandshake, name); Expanded(t.clientHandshake, name); Expanded(t.serverData, name);
+  Expanded(t.clientData, name); Expanded(t.next, name);
+  K.Forget(h); K.Wipe(client); K.Wipe(server); K.Wipe(dataClient); K.Wipe(dataServer); K.Wipe(e);
+  n := K.HashSize(K.Aes256GcmSha384); Check.Same(n, 48, name, "HashSize"::bytes)
+END Schedule;
+
+(* --- records ------------------------------------------------------------------ *)
+
+(* A published record opened with its published secret, and made again. *)
+PROCEDURE OneRecord(secret, record, says: Check.Data; type: INTEGER; name: ARRAY OF BYTE);
+VAR w: R.Writer; r: R.Reader; traffic: K.Traffic; k: K.RecordKeys; got, n, used: INTEGER;
+BEGIN
+  K.Load(traffic, Aes128, WINDOW(secret.bytes, 0, secret.used));
+  R.ResetReader(r); R.ResetWriter(w);
+  K.RecordKey(traffic, k); R.ProtectReader(r, k.key, k.iv);
+  Check.Same(R.Need(r, WINDOW(record.bytes, 0, record.used), n), TLS.Ok, name, "Need"::bytes);
+  Check.Same(n, record.used, name, "the record's length"::bytes);
+  Check.Same(R.Read(r, WINDOW(record.bytes, 0, record.used), plain, got, n), TLS.Ok, name, "Read"::bytes);
+  Check.Same(got, type, name, "the type"::bytes); Is(WINDOW(plain, 0, n), says, name, "the content"::bytes);
+  Check.Same(R.Opened(r), 1, name, "Opened"::bytes);
+  K.RecordKey(traffic, k); R.ProtectWriter(w, k.key, k.iv); used := 0;
+  Check.Same(R.Size(w, type, says.used, 0), record.used, name, "Size"::bytes);
+  Check.Same(R.Write(w, type, WINDOW(says.bytes, 0, says.used), 0, FALSE, wire, used), TLS.Ok, name, "Write"::bytes);
+  Is(WINDOW(wire, 0, used), record, name, "the record made again"::bytes); Check.Same(R.Written(w), 1, name, "Written"::bytes);
+  R.ResetReader(r); R.ResetWriter(w); K.Wipe(traffic)
+END OneRecord;
+
+PROCEDURE RecordsOf(name: ARRAY OF BYTE);
+VAR w: R.Writer; used: INTEGER; first, answer: Check.Data;
+BEGIN
+  R.ResetWriter(w); used := 0;
+  Check.Same(R.Write(w, R.Handshake, WINDOW(t.hello.bytes, 0, t.hello.used), 0, TRUE, wire, used), TLS.Ok, name, "Write"::bytes);
+  Is(WINDOW(wire, 0, used), t.helloRecord, name, "the first record"::bytes);
+  (* the answer stands behind a ChangeCipherSpec in one of the traces *)
+  answer := t.answerRecord;
+  IF answer.bytes[0] = 20 THEN ASSERT(Bytes.Move(answer.bytes, 6, answer.used - 6, 0)); answer.used := answer.used - 6 END;
+  first := t.answer; OneRecord(t.clientHandshake.secret, answer, first, R.Handshake, name);
+  IF t.ticket.used > 0 THEN
+    IF t.ticketRecord.used > 0 THEN OneRecord(t.serverData.secret, t.ticketRecord, t.ticket, R.Handshake, name) END
+  END;
+  IF t.clientRecord.used > 0 THEN OneRecord(t.clientData.secret, t.clientRecord, t.clientSays, R.ApplicationData, name) END
+END RecordsOf;
+
+(* --- messages ------------------------------------------------------------------ *)
+
+PROCEDURE Whole(d: Check.Data; VAR r: Bytes.Range);
+BEGIN r.start := 0; r.count := d.used END Whole;
+
+(* The published messages, all of them read against the published ClientHello. *)
+PROCEDURE MessagesOf(name: ARRAY OF BYTE);
+VAR data: ARRAY 2000 OF BYTE; mine, r, list, cert, ext, sig: Bytes.Range; o: M.Offer; h: M.Hello; a: M.Agreed; scheme, at: INTEGER;
+    hello: Check.Data;
+
+  PROCEDURE Put(d: Check.Data; VAR data: ARRAY OF BYTE; at: INTEGER; VAR r: Bytes.Range);
+  BEGIN r.start := at; r.count := d.used; ASSERT(Bytes.Copy(d.bytes, 0, d.used, data, at)) END Put;
+
+BEGIN
+  hello := t.hello; IF t.second.used > 0 THEN hello := t.second END;
+  Put(hello, data, 0, mine); at := mine.count;
+  Check.Same(M.ReadClientHello(data, mine, o), TLS.Ok, name, "ReadClientHello"::bytes);
+  Put(t.serverHello, data, at, r);
+  Check.Same(M.ReadServerHello(data, r, o, h), TLS.Ok, name, "ReadServerHello"::bytes);
+  Check.That(~h.retry & (h.suite = Aes128) & (h.share.count > 0), name, "the ServerHello"::bytes);
+  Put(t.extensions, data, at, r);
+  Check.Same(M.ReadEncryptedExtensions(data, r, o, a), TLS.Ok, name, "ReadEncryptedExtensions"::bytes);
+  Check.That((a.protocol.count = 0) & ~a.rawKey, name, "EncryptedExtensions"::bytes);
+  IF t.request.used > 0 THEN
+    Put(t.request, data, at, r); Check.Same(M.ReadCertificateRequest(data, r), TLS.Ok, name, "ReadCertificateRequest"::bytes)
+  END;
+  Put(t.certificate, data, at, r);
+  Check.Same(M.ReadCertificate(data, r, o, a, list), TLS.Ok, name, "ReadCertificate"::bytes);
+  Check.That(M.NextCertificate(data, list, cert, ext) & (list.count = 0) & (ext.count = 0) & (data[cert.start] = 30H), name, "NextCertificate"::bytes);
+  Check.That(~M.NextCertificate(data, list, cert, ext), name, "the end of the list"::bytes);
+  Put(t.verify, data, at, r);
+  Check.Same(M.ReadCertificateVerify(data, r, o, scheme, sig), TLS.Ok, name, "ReadCertificateVerify"::bytes);
+  Check.Same(sig.count, t.verify.used - 8, name, "the signature"::bytes);
+  Put(t.finished, data, at, r); Check.Same(M.ReadFinished(data, r, 32, sig), TLS.Ok, name, "ReadFinished"::bytes);
+  IF t.retry.used > 0 THEN
+    Put(t.hello, data, 0, mine); ASSERT(M.ReadClientHello(data, mine, o) = TLS.Ok); Put(t.retry, data, mine.count, r);
+    Check.Same(M.ReadServerHello(data, r, o, h), TLS.Ok, name, "the retry"::bytes);
+    Check.That(h.retry & (h.group = M.Secp256r1) & (h.cookie.count > 0) & (h.share.count = 0), name, "HelloRetryRequest"::bytes)
+  END
+END MessagesOf;
+
+(* --- the session ---------------------------------------------------------------- *)
+
+PROCEDURE Collect(VAR n: INTEGER);
+VAR k: INTEGER;
+BEGIN WHILE TLS.Pending(s) > 0 DO TLS.Drain(s, WINDOW(out, n, LEN(out) - n), k); n := n + k END END Collect;
+
+(* A trace replayed with its wire cut into pieces: the first of cut bytes, the
+   rest of step. Everything the client sends has to be what the RFC has. The
+   server's RSA signature is not checked: nothing here can. *)
+PROCEDURE Session(cut, step: INTEGER; VAR end: INTEGER; name: ARRAY OF BYTE);
+VAR status, at, n, k, total, limit, heard: INTEGER; said, done, met: BOOLEAN; got: ARRAY 200 OF BYTE; key: ARRAY 32 OF BYTE;
+
+  PROCEDURE Add(d: Check.Data; VAR total: INTEGER);
+  BEGIN ASSERT(Bytes.Copy(d.bytes, 0, d.used, wire, total)); total := total + d.used END Add;
+
+BEGIN
+  total := 0; Add(t.flight, total); Add(t.ticketRecord, total); Add(t.serverRecord, total); Add(t.serverClose, total); end := total;
+  ASSERT(Bytes.Copy(t.hello.bytes, 0, t.hello.used, work, 0));
+  Check.Same(TLS.Start(s, work, t.hello.used), TLS.Ok, name, "Start"::bytes);
+  at := 0; n := 0; limit := cut; said := FALSE; done := FALSE; met := FALSE; heard := 0;
+  WHILE ~done DO
+    IF ~said THEN status := TLS.Handshake(s, work) ELSE status := TLS.ReadSome(s, WINDOW(got, heard, LEN(got) - heard), k) END;
+    IF status = TLS.WantWrite THEN Collect(n)
+    ELSIF status = TLS.WantRead THEN
+      IF at = limit THEN limit := limit + step; IF limit > total THEN limit := total END END;
+      IF at = total THEN done := TRUE
+      ELSE status := TLS.Supply(s, WINDOW(wire, at, limit - at), k); at := at + k; done := status # TLS.Ok
+      END
+    ELSIF status = TLS.NeedSecret THEN status := TLS.Agree(s, WINDOW(t.shared.bytes, 0, t.shared.used)); done := status # TLS.Ok
+    ELSIF status = TLS.NeedPeer THEN met := TRUE; status := TLS.AcceptPeer(s)
+    ELSIF (status = TLS.Ok) & ~said THEN
+      Collect(n); said := TRUE;
+      Check.That(Bytes.Equal(WINDOW(out, 0, t.helloRecord.used), WINDOW(t.helloRecord.bytes, 0, t.helloRecord.used)), name, "the first record"::bytes);
+      Is(WINDOW(out, t.helloRecord.used, n - t.helloRecord.used), t.answerRecord, name, "the client's answer"::bytes);
+      n := 0; ASSERT(TLS.WriteSome(s, WINDOW(t.clientSays.bytes, 0, t.clientSays.used), k) = TLS.Ok); Collect(n);
+      Is(WINDOW(out, 0, n), t.clientRecord, name, "the client's data"::bytes);
+      ASSERT(TLS.Export(s, "EXPORTER-Channel-Binding"::bytes, ""::bytes, key) = TLS.Ok); Is(key, t.exporter, name, "exported"::bytes);
+      Check.Same(TLS.Suite(s), Aes128, name, "Suite"::bytes)
+    ELSIF status = TLS.Ok THEN heard := heard + k
+    ELSE done := TRUE
+    END
+  END;
+  Check.Same(status, TLS.PeerClosed, name, "the end"::bytes); Check.That(met, name, "the peer was shown"::bytes);
+  Is(WINDOW(got, 0, heard), t.serverSays, name, "the server's data"::bytes);
+  n := 0; Check.Same(TLS.BeginShutdown(s), TLS.Ok, name, "BeginShutdown"::bytes); Collect(n);
+  Is(WINDOW(out, 0, n), t.clientClose, name, "the client's close"::bytes); TLS.Close(s)
+END Session;
+
+(* --- recordings ------------------------------------------------------------------- *)
+
+(* A connection to OpenSSL's server: the client's part made again from the same
+   random numbers, byte for byte. *)
+PROCEDURE Connection(suite: INTEGER; name: ARRAY OF BYTE);
+VAR suites: ARRAY 1 OF INTEGER; groups: ARRAY 2 OF INTEGER; schemes: ARRAY 3 OF INTEGER; list: ARRAY 20 OF BYTE;
+    n, k, at, status, group, sent, heard: INTEGER; share: Bytes.Range; peer: TLS.Peer; signed: ARRAY TLS.MaxSigned OF BYTE; key: ARRAY 32 OF BYTE;
+    got: ARRAY 200 OF BYTE; done: BOOLEAN; client: K.Traffic; w: R.Writer; keys: K.RecordKeys;
+BEGIN
+  suites[0] := suite; groups[0] := M.X25519; groups[1] := M.Secp256r1;
+  schemes[0] := M.Ed25519; schemes[1] := M.EcdsaSecp256r1Sha256; schemes[2] := M.RsaPssRsaeSha256;
+  n := 0; ASSERT(M.AddProtocol(list, n, "residue-1"::bytes) = TLS.Ok); k := n; n := 0;
+  Check.Same(M.WriteClientHello(WINDOW(c.random.bytes, 0, 32), WINDOW(c.session.bytes, 0, c.session.used), suites, groups, schemes,
+    WINDOW(c.share.bytes, 0, c.share.used), "server.example"::bytes, WINDOW(list, 0, k), FALSE, work, n), TLS.Ok, name, "WriteClientHello"::bytes);
+  ASSERT(TLS.Start(s, work, n) = TLS.Ok);
+  at := 0; sent := 0; done := FALSE; heard := 0;
+  WHILE ~done DO
+    status := TLS.Handshake(s, work);
+    IF status = TLS.WantWrite THEN Collect(sent)
+    ELSIF status = TLS.WantRead THEN
+      IF at = c.flight.used THEN done := TRUE
+      ELSE ASSERT(TLS.Supply(s, WINDOW(c.flight.bytes, at, c.flight.used - at), k) = TLS.Ok); at := at + k END
+    ELSIF status = TLS.NeedShare THEN
+      Check.Same(TLS.Share(s, group, share), TLS.Ok, name, "Share"::bytes); Check.Same(group, M.Secp256r1, name, "the group asked for"::bytes);
+      Check.Same(TLS.Retry(s, work, WINDOW(c.retryShare.bytes, 0, c.retryShare.used)), TLS.Ok, name, "Retry"::bytes)
+    ELSIF status = TLS.NeedSecret THEN ASSERT(TLS.Agree(s, WINDOW(c.shared.bytes, 0, c.shared.used)) = TLS.Ok)
+    ELSIF status = TLS.NeedPeer THEN
+      Check.Same(TLS.GetPeer(s, peer), TLS.Ok, name, "GetPeer"::bytes); Check.Same(peer.scheme, M.Ed25519, name, "the scheme"::bytes);
+      Is(WINDOW(work, peer.signature.start, peer.signature.count), c.signature, name, "the signature that OpenSSL checked"::bytes);
+      n := 0; Check.Same(TLS.SignedContent(s, signed, n), TLS.Ok, name, "SignedContent"::bytes);
+      Is(WINDOW(signed, 0, n), c.content, name, "the content it checked it over"::bytes);
+      ASSERT(TLS.AcceptPeer(s) = TLS.Ok)
+    ELSE done := TRUE
+    END
+  END;
+  Check.Same(status, TLS.Ok, name, "Handshake"::bytes);
+  Check.Same(TLS.Suite(s), suite, name, "Suite"::bytes);
+  Check.Same(TLS.Protocol(s, got, n), TLS.Ok, name, "Protocol"::bytes);
+  Check.That(Bytes.Equal(WINDOW(got, 0, n), "residue-1"::bytes), name, "the protocol"::bytes);
+  ASSERT(TLS.Export(s, "EXPORTER-Channel-Binding"::bytes, ""::bytes, key) = TLS.Ok);
+  Is(key, c.exporter, name, "what OpenSSL exported"::bytes);
+  Collect(sent); n := sent;                                  (* the first of data is under the key that OpenSSL logged *)
+  ASSERT(TLS.WriteSome(s, "over the wire\n"::bytes, k) = TLS.Ok); Collect(sent);
+  K.Load(client, suite, WINDOW(c.clientData.bytes, 0, c.clientData.used)); K.RecordKey(client, keys);
+  R.ResetWriter(w); R.ProtectWriter(w, keys.key, keys.iv); k := 0;
+  ASSERT(R.Write(w, R.ApplicationData, "over the wire\n"::bytes, 0, FALSE, wire, k) = TLS.Ok);
+  Check.That(Bytes.Equal(WINDOW(wire, 0, k), WINDOW(out, n, sent - n)), name, "data under the logged secret"::bytes);
+  Check.Same(TLS.UpdateKeys(s), TLS.Ok, name, "UpdateKeys"::bytes); Collect(sent);
+  ASSERT(TLS.WriteSome(s, "after a key update\n"::bytes, k) = TLS.Ok); Collect(sent);
+  Check.Same(TLS.BeginShutdown(s), TLS.Ok, name, "BeginShutdown"::bytes); Collect(sent);
+  n := c.hello.used + c.second.used;
+  Is(WINDOW(out, 0, c.hello.used), c.hello, name, "the first message"::bytes);
+  Is(WINDOW(out, c.hello.used, c.second.used), c.second, name, "the second"::bytes);
+  Is(WINDOW(out, n, sent - n), c.answer, name, "all that was sent after it"::bytes);
+  at := 0; done := FALSE;
+  WHILE ~done DO
+    status := TLS.ReadSome(s, WINDOW(got, heard, LEN(got) - heard), k); heard := heard + k;
+    IF status = TLS.WantRead THEN
+      IF at = c.later.used THEN done := TRUE
+      ELSE ASSERT(TLS.Supply(s, WINDOW(c.later.bytes, at, c.later.used - at), k) = TLS.Ok); at := at + k END
+    ELSE done := status # TLS.Ok
+    END
+  END;
+  Check.That(Bytes.Equal(WINDOW(got, 0, heard), "from the server\nunder a new key\n"::bytes), name, "what the server said"::bytes);
+  TLS.Close(s); K.Wipe(client); R.ResetWriter(w)
+END Connection;
+
+PROCEDURE Run*;
+VAR i, end: INTEGER;
+BEGIN
+  Published.Simple(t); Schedule("RFC 8448 3"::bytes); RecordsOf("RFC 8448 3"::bytes); MessagesOf("RFC 8448 3"::bytes);
+  Session(0, 100000, end, "RFC 8448 3, whole"::bytes); Session(1, 1, end, "RFC 8448 3, byte by byte"::bytes);
+  FOR i := 1 TO end - 1 DO Session(i, 100000, end, "RFC 8448 3, cut in two"::bytes) END;
+  Published.Retried(t); Schedule("RFC 8448 5"::bytes); RecordsOf("RFC 8448 5"::bytes); MessagesOf("RFC 8448 5"::bytes);
+  Published.Requested(t); Schedule("RFC 8448 6"::bytes); RecordsOf("RFC 8448 6"::bytes); MessagesOf("RFC 8448 6"::bytes);
+  Published.Compatible(t); Schedule("RFC 8448 7"::bytes); RecordsOf("RFC 8448 7"::bytes); MessagesOf("RFC 8448 7"::bytes);
+  Session(0, 100000, end, "RFC 8448 7, whole"::bytes); Session(1, 1, end, "RFC 8448 7, byte by byte"::bytes);
+  FOR i := 1 TO end - 1 DO Session(i, 100000, end, "RFC 8448 7, cut in two"::bytes) END;
+  Recorded.Aes128(c); Connection(K.Aes128GcmSha256, "OpenSSL, AES-128"::bytes);
+  Recorded.Aes256(c); Connection(K.Aes256GcmSha384, "OpenSSL, AES-256"::bytes);
+  Recorded.ChaCha(c); Connection(K.ChaCha20Poly1305Sha256, "OpenSSL, ChaCha20"::bytes);
+  Recorded.Retry256(c); Connection(K.Aes256GcmSha384, "OpenSSL, a retry"::bytes)
+END Run;
+
+END Replay.

@@ -1,0 +1,334 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+
+(* The session against a server that misbehaves: what is refused, with which
+   status and alert, and that nothing gets through before the peer is known. *)
+MODULE Hostile;
+IMPORT TLS, Bytes, R := TLS.Records, K := TLS.Schedule, M := TLS.Messages, S := TLS.Status, Check, Peer, Trace, Published;
+
+CONST Room = Peer.Room; Aes128 = K.Aes128GcmSha256;
+
+VAR
+  t: Trace.Published; into: ARRAY 60000 OF BYTE; saved: ARRAY 60000 OF BYTE;
+
+(* The session has ended with status, for good, and told the peer the alert
+   that belongs to it, or nothing when quiet. *)
+PROCEDURE Ended(got, status: INTEGER; quiet: BOOLEAN; name: ARRAY OF BYTE);
+VAR n, type, count, last: INTEGER; one: ARRAY 40 OF BYTE; r: Bytes.Range; g: INTEGER;
+BEGIN
+  Peer.Collect; Check.Same(got, status, name, "the status"::bytes); Check.Same(TLS.Alert(Peer.w.s), S.AlertFor(status), name, "the alert"::bytes);
+  last := -1; WHILE Peer.Listen(type, count) = TLS.Ok DO IF (type = R.Alert) & (count = 2) THEN last := Peer.w.plain[1] END END;
+  IF quiet THEN Check.Same(last, -1, name, "the alert that was sent"::bytes) ELSE Check.Same(last, S.AlertFor(status), name, "the alert that was sent"::bytes) END;
+  (* every call says so from now on *)
+  Check.Same(TLS.Handshake(Peer.w.s, Peer.w.work), status, name, "Handshake afterwards"::bytes);
+  Check.Same(TLS.ReadSome(Peer.w.s, one, n), status, name, "ReadSome afterwards"::bytes); Check.Same(n, 0, name, "its count"::bytes);
+  Check.Same(TLS.WriteSome(Peer.w.s, one, n), status, name, "WriteSome afterwards"::bytes); Check.Same(n, 0, name, "its count"::bytes);
+  Check.Same(TLS.Supply(Peer.w.s, one, n), status, name, "Supply afterwards"::bytes); Check.Same(n, 0, name, "its count"::bytes);
+  Check.Same(TLS.AcceptPeer(Peer.w.s), status, name, "AcceptPeer afterwards"::bytes);
+  Check.Same(TLS.Agree(Peer.w.s, Peer.w.shared), status, name, "Agree afterwards"::bytes);
+  Check.Same(TLS.Share(Peer.w.s, g, r), status, name, "Share afterwards"::bytes);
+  Check.Same(TLS.Export(Peer.w.s, "x"::bytes, ""::bytes, one), status, name, "Export afterwards"::bytes);
+  Check.Same(TLS.BeginShutdown(Peer.w.s), status, name, "BeginShutdown afterwards"::bytes);
+  Check.Same(TLS.Pending(Peer.w.s), 0, name, "Pending afterwards"::bytes)
+END Ended;
+
+(* --- damage --------------------------------------------------------------- *)
+
+(* Every byte of the server's first flight changed, one at a time. Only the
+   version in the headers of the two records without protection means nothing.
+   A longer message asks for more room than there is, or for more bytes. *)
+PROCEDURE Damage;
+VAR i, k, at, n, status, second: INTEGER; done, met: BOOLEAN; wire: Check.Data; work: ARRAY 2000 OF BYTE;
+BEGIN
+  Published.Compatible(t); k := 0;
+  second := 5 + t.flight.bytes[3] * 256 + t.flight.bytes[4]; ASSERT(t.flight.bytes[second] = R.ChangeCipherSpec);
+  FOR i := 0 TO t.flight.used - 1 DO
+    wire := t.flight; wire.bytes[i] := (wire.bytes[i] + 1 + i * 37 MOD 255) MOD 256;
+    ASSERT(Bytes.Copy(t.hello.bytes, 0, t.hello.used, work, 0)); ASSERT(TLS.Start(Peer.w.s, work, t.hello.used) = TLS.Ok);
+    at := 0; done := FALSE; met := FALSE; Peer.w.sentCount := 0;
+    WHILE ~done DO
+      status := TLS.Handshake(Peer.w.s, work);
+      IF status = TLS.WantWrite THEN Peer.w.sentCount := 0; Peer.Collect
+      ELSIF (status = TLS.WantRead) & (at < wire.used) THEN
+        status := TLS.Supply(Peer.w.s, WINDOW(wire.bytes, at, wire.used - at), n); at := at + n; done := status # TLS.Ok
+      ELSIF status = TLS.NeedSecret THEN done := TLS.Agree(Peer.w.s, WINDOW(t.shared.bytes, 0, 32)) # TLS.Ok
+      ELSIF status = TLS.NeedPeer THEN met := TRUE; ASSERT(TLS.AcceptPeer(Peer.w.s) = TLS.Ok)
+      ELSE done := TRUE
+      END
+    END;
+    Check.That((status = TLS.Ok) = ((i = 1) OR (i = 2) OR (i = second + 1) OR (i = second + 2)), "damage"::bytes, "whether a changed flight was accepted"::bytes);
+    IF status = TLS.Ok THEN INC(k)
+    ELSE
+      Check.That(~met, "damage"::bytes, "the peer was shown after a change"::bytes);
+      Check.That(S.Failed(status) OR (status = TLS.WantRead) OR (status = TLS.NoSpace), "damage"::bytes, "how it ended"::bytes)
+    END
+  END;
+  Check.Same(k, 4, "damage"::bytes, "the changes that mean nothing"::bytes)
+END Damage;
+
+(* A connection's data records changed, left out, repeated or exchanged. *)
+PROCEDURE Order;
+VAR i, n, one, two: INTEGER;
+BEGIN
+  FOR i := 0 TO 3 DO
+    Peer.Connect(Aes128); Peer.Send(R.ApplicationData, "first"::bytes, 0); one := Peer.w.p.count; Peer.Send(R.ApplicationData, "second"::bytes, 0);
+    two := Peer.w.p.count; ASSERT(Bytes.Copy(Peer.w.p.wire, 0, two, saved, 0));
+    Peer.w.p.count := 0;
+    IF i = 0 THEN Peer.Raw(WINDOW(saved, one, two - one)); Peer.Raw(WINDOW(saved, 0, one))
+    ELSIF i = 1 THEN Peer.Raw(WINDOW(saved, 0, one)); Peer.Raw(WINDOW(saved, 0, one))
+    ELSIF i = 2 THEN Peer.Raw(WINDOW(saved, one, two - one))
+    ELSE saved[two - 1] := (saved[two - 1] + 1) MOD 256; Peer.Raw(WINDOW(saved, 0, two))
+    END;
+    Ended(Peer.Hear(Room, into, n), TLS.BadRecord, FALSE, "order of records"::bytes);
+    IF ODD(i) THEN Check.That(Bytes.Equal(WINDOW(into, 0, n), "first"::bytes), "order of records"::bytes, "what came before is given out"::bytes)
+    ELSE Check.Same(n, 0, "order of records"::bytes, "nothing is given out"::bytes)
+    END
+  END
+END Order;
+
+(* --- what does not belong --------------------------------------------------- *)
+
+(* Something wrong instead of the ServerHello, without protection. *)
+PROCEDURE First(status: INTEGER; name: ARRAY OF BYTE);
+BEGIN Ended(Peer.Shake(Room), status, FALSE, name) END First;
+
+PROCEDURE Hello(extensions: ARRAY OF BYTE; status: INTEGER; name: ARRAY OF BYTE);
+VAR d: Check.Data; m: ARRAY 1000 OF BYTE; n: INTEGER;
+BEGIN
+  Peer.Open(Aes128, TRUE); Check.Decode(extensions, d); n := 0;
+  Peer.MakeHello(FALSE, WINDOW(d.bytes, 0, d.used), m, n); Peer.Say(WINDOW(m, 0, n)); First(status, name)
+END Hello;
+
+PROCEDURE RetryWith(extensions: ARRAY OF BYTE; status: INTEGER; name: ARRAY OF BYTE);
+VAR d: Check.Data; m: ARRAY 1000 OF BYTE; n: INTEGER;
+BEGIN
+  Peer.Open(Aes128, TRUE); Check.Decode(extensions, d); n := 0;
+  Peer.MakeHello(TRUE, WINDOW(d.bytes, 0, d.used), m, n); Peer.Say(WINDOW(m, 0, n)); First(status, name)
+END RetryWith;
+
+(* A ServerHello with byte at changed to value. *)
+PROCEDURE Changed(at, value, status: INTEGER; name: ARRAY OF BYTE);
+VAR d: Check.Data; m: ARRAY 1000 OF BYTE; n: INTEGER;
+BEGIN
+  Peer.Open(Aes128, TRUE); n := 0; Check.Decode("002b0002030400330005001d000101"::bytes, d);
+  Peer.MakeHello(FALSE, WINDOW(d.bytes, 0, d.used), m, n); m[at] := value; Peer.Say(WINDOW(m, 0, n)); First(status, name)
+END Changed;
+
+(* A server of TLS 1.2: no extensions, and a random that ends with mark. *)
+PROCEDURE Older(mark: ARRAY OF BYTE; status: INTEGER; name: ARRAY OF BYTE);
+VAR m: ARRAY 1000 OF BYTE; n: INTEGER;
+BEGIN
+  Peer.Open(Aes128, TRUE); n := 0; Peer.MakeHello(FALSE, ""::bytes, m, n); n := n - 2; m[3] := n - 4;
+  ASSERT(Bytes.Copy(mark, 0, LEN(mark), m, 4 + 2 + 32 - LEN(mark))); Peer.Say(WINDOW(m, 0, n)); First(status, name)
+END Older;
+
+PROCEDURE Hellos;
+VAR d: Check.Data; n: INTEGER;
+BEGIN
+  Peer.Open(Aes128, FALSE); Peer.Raw("\u{17}\u{03}\u{03}\0\u{05}hello"::bytes); First(TLS.Unexpected, "data instead of a hello"::bytes);
+  Peer.Open(Aes128, FALSE); Peer.Raw("HTTP/1.1 400"::bytes); First(TLS.Unexpected, "another protocol"::bytes);
+  Peer.Open(Aes128, FALSE); Peer.Raw("\u{16}\u{03}\u{03}\0\0"::bytes); First(TLS.Unexpected, "an empty record"::bytes);
+  Peer.Open(Aes128, FALSE); Peer.Raw("\u{16}\u{03}\u{03}\u{40}\u{01}"::bytes); First(TLS.Overflow, "a record too long"::bytes);
+  Peer.Open(Aes128, FALSE); Peer.Raw("\u{14}\u{03}\u{03}\0\u{01}\u{02}"::bytes); First(TLS.Unexpected, "a strange ChangeCipherSpec"::bytes);
+  Peer.Open(Aes128, FALSE); Peer.Raw("\u{15}\u{03}\u{03}\0\u{01}\u{02}"::bytes); First(TLS.Malformed, "half an alert"::bytes);
+  Peer.Open(Aes128, FALSE); Peer.Tell(M.EncryptedExtensions, "0000"::bytes); First(TLS.Unexpected, "another message first"::bytes);
+  Peer.Open(Aes128, FALSE); Peer.Tell(M.ServerHello, "0303"::bytes); First(TLS.Malformed, "a hello cut short"::bytes);
+  Hello("002b00020304"::bytes, TLS.Missing, "no share"::bytes);
+  Hello("002b00020304003300050017000101"::bytes, TLS.Illegal, "a share of another group"::bytes);
+  Hello("002b0002030400330004001d0000"::bytes, TLS.Malformed, "an empty share"::bytes);
+  Hello("002b0002030400330005001d0001010010000100"::bytes, TLS.Illegal, "an extension from elsewhere"::bytes);
+  Hello("002b0002030400330005001d000101002a0000"::bytes, TLS.Unsolicited, "early data"::bytes);
+  Hello("002b0002030400330005001d00010100330005001d000101"::bytes, TLS.Illegal, "two shares"::bytes);
+  Hello("002b0002030400330005001d000101002c0003000101"::bytes, TLS.Unsolicited, "a cookie in a ServerHello"::bytes);
+  Hello("002b00020303"::bytes, TLS.Illegal, "TLS 1.2 in the extension"::bytes);
+  Hello("002b000203"::bytes, TLS.Malformed, "extensions cut short"::bytes);
+  Changed(4, 2, TLS.Illegal, "another legacy version"::bytes);
+  Changed(40, 1, TLS.Illegal, "another session identifier"::bytes);
+  Changed(38, 31, TLS.Malformed, "a session identifier of another length"::bytes);
+  Changed(72, 4, TLS.Illegal, "a suite that was not offered"::bytes);
+  Changed(73, 1, TLS.Illegal, "compression"::bytes);
+  Older(""::bytes, TLS.Version, "a server of TLS 1.2"::bytes);
+  Older("DOWNGRD\u{01}"::bytes, TLS.Downgrade, "a downgrade to TLS 1.2"::bytes);
+  Older("DOWNGRD\0"::bytes, TLS.Downgrade, "a downgrade further down"::bytes);
+  Older("DOWNGRD\u{02}"::bytes, TLS.Version, "not the mark"::bytes);
+  RetryWith("002b00020304"::bytes, TLS.Illegal, "a retry for nothing"::bytes);
+  RetryWith("002b0002030400330002001d"::bytes, TLS.Illegal, "a retry for the group there was"::bytes);
+  RetryWith("002b0002030400330002001e"::bytes, TLS.Illegal, "a retry for another group"::bytes);
+  RetryWith("002b00020304003300020017002c00020000"::bytes, TLS.Malformed, "an empty cookie"::bytes);
+  RetryWith("002b00020304002c0003000101002c0003000101"::bytes, TLS.Illegal, "two cookies"::bytes);
+  (* more behind the ServerHello under the old, that is no, protection *)
+  Peer.Open(Aes128, FALSE); Check.Decode("002b0002030400330005001d000101"::bytes, d);
+  n := 0; Peer.MakeHello(FALSE, WINDOW(d.bytes, 0, d.used), into, n); into[n] := 8; Peer.Send(R.Handshake, WINDOW(into, 0, n + 1), 0);
+  First(TLS.Unexpected, "a message across a change of keys"::bytes)
+END Hellos;
+
+(* A handshake that goes wrong after the ServerHello, in the way of case. *)
+PROCEDURE Middle(way, status: INTEGER; name: ARRAY OF BYTE);
+VAR d, key: Check.Data; got: INTEGER;
+BEGIN
+  Peer.Begin(Aes128, FALSE); Peer.Key(key);
+  CASE way OF
+    0: Peer.Send(R.ApplicationData, "early"::bytes, 0)
+  | 1: Peer.Settle; Peer.Send(R.ApplicationData, "early"::bytes, 0)
+  | 2: Peer.Settle; Peer.Certify(WINDOW(key.bytes, 0, 44)); Peer.Send(R.ApplicationData, "early"::bytes, 0)
+  | 3: Peer.Certify(WINDOW(key.bytes, 0, 44))
+  | 4: Peer.Settle; Peer.Sign
+  | 5: Peer.Settle; Peer.Settle
+  | 6: Peer.Settle; Peer.MakeFinished(FALSE, d); Peer.Say(WINDOW(d.bytes, 0, d.used))
+  | 7: Peer.Settle; Peer.Certify(WINDOW(key.bytes, 0, 44)); Peer.Certify(WINDOW(key.bytes, 0, 44))
+  | 8: Peer.Tell(M.EncryptedExtensions, "0006002a00020000"::bytes)
+  | 9: Peer.Tell(M.EncryptedExtensions, "000f001000060004036f6e660014000102"::bytes)
+  | 10: Peer.Tell(M.EncryptedExtensions, "0006002b00020304"::bytes)
+  | 11: Peer.Tell(M.EncryptedExtensions, "0014001000060004036f6e65001000060004036f6e65"::bytes)
+  | 12: Peer.Tell(M.EncryptedExtensions, "00050014000101"::bytes)
+  | 13: Peer.Tell(M.EncryptedExtensions, "00050014000102ff"::bytes)
+  | 14: Peer.Tell(M.EncryptedExtensions, "0006001c0002003f"::bytes)
+  | 15: Peer.Tell(M.EncryptedExtensions, "0006001c00020040"::bytes); Peer.Tell(M.CertificateRequest, "000008000d000400020807"::bytes);
+        Peer.Tell(M.CertificateRequest, "000008000d000400020807"::bytes)
+  | 16: Peer.Settle; Peer.Tell(M.CertificateRequest, "000005000a000100"::bytes)
+  | 17: Peer.Settle; Peer.Tell(M.CertificateRequest, "01010008000d000400020807"::bytes)
+  | 18: Peer.Settle; Peer.Tell(M.CertificateRequest, "000010000d000400020807000d000400020807"::bytes)
+  | 19: Peer.Settle; Peer.Tell(M.Certificate, "00000000"::bytes)
+  | 20: Peer.Settle; Peer.Tell(M.Certificate, "0101000006000001300000"::bytes)
+  | 21: Peer.Settle; Peer.Tell(M.Certificate, "0000000c000001300000000001300000"::bytes)
+  | 22: Peer.Settle; Peer.Tell(M.Certificate, "0000000a00000130000400100000"::bytes)
+  | 23: Peer.Settle; Peer.Certify(WINDOW(key.bytes, 0, 44)); Peer.Tell(M.CertificateVerify, "0401000401020304"::bytes)
+  | 24: Peer.Settle; Peer.Certify(WINDOW(key.bytes, 0, 44)); Peer.Tell(M.CertificateVerify, "0807000501020304"::bytes)
+  | 25: Peer.Settle; Peer.Send(R.Alert, "\u{01}"::bytes, 0)
+  | 26: Peer.Tell(M.NewSessionTicket, "00"::bytes)
+  | 27: Peer.Tell(M.KeyUpdate, "00"::bytes)
+  | 28: Peer.Send(R.Handshake, "\u{08}\0"::bytes, 0); Peer.Send(R.Alert, "\u{02}\u{28}\0"::bytes, 0)
+  | 29: Peer.Send(R.Handshake, "\u{08}\0"::bytes, 0); Peer.Send(R.ApplicationData, "x"::bytes, 0)
+  | 30: Peer.Raw("\u{16}\u{03}\u{03}\0\u{01}x"::bytes)                         (* without protection now *)
+  | 31: Peer.Raw("\u{17}\u{03}\u{03}\0\u{10}abcdefghijklmnop"::bytes)           (* only a tag *)
+  | 32: Peer.Raw("\u{17}\u{03}\u{03}\u{41}\u{01}"::bytes)
+  | 33: Peer.Raw("\u{17}\u{03}\u{03}\0\0"::bytes)
+  END;
+  got := Peer.Shake(Room);
+  Ended(got, status, FALSE, name)
+END Middle;
+
+PROCEDURE Middles;
+BEGIN
+  Middle(0, TLS.Unexpected, "data before EncryptedExtensions"::bytes); Middle(1, TLS.Unexpected, "data before the certificate"::bytes);
+  Middle(2, TLS.Unexpected, "data before the signature"::bytes); Middle(3, TLS.Unexpected, "the certificate too early"::bytes);
+  Middle(4, TLS.Unexpected, "the signature too early"::bytes); Middle(5, TLS.Unexpected, "EncryptedExtensions twice"::bytes);
+  Middle(6, TLS.Unexpected, "Finished without a certificate"::bytes); Middle(7, TLS.Unexpected, "the certificate twice"::bytes);
+  Middle(8, TLS.Unsolicited, "early data accepted"::bytes); Middle(9, TLS.Illegal, "a protocol that was not offered"::bytes);
+  Middle(10, TLS.Illegal, "the version again"::bytes); Middle(11, TLS.Illegal, "two protocols"::bytes);
+  Middle(12, TLS.Illegal, "a kind of certificate not offered"::bytes); Middle(13, TLS.Malformed, "more than there should be"::bytes);
+  Middle(14, TLS.Illegal, "a record size limit of 63"::bytes); Middle(15, TLS.Unexpected, "two requests for a certificate"::bytes);
+  Middle(16, TLS.Missing, "a request without schemes"::bytes); Middle(17, TLS.Illegal, "a request with a context"::bytes);
+  Middle(18, TLS.Illegal, "a request with schemes twice"::bytes); Middle(19, TLS.Malformed, "no certificate at all"::bytes);
+  Middle(20, TLS.Illegal, "a certificate with a context"::bytes); Middle(21, TLS.Illegal, "two raw keys"::bytes);
+  Middle(22, TLS.Illegal, "an extension that does not belong to a certificate"::bytes);
+  Middle(23, TLS.Illegal, "a signature scheme not offered"::bytes); Middle(24, TLS.Malformed, "a signature cut short"::bytes);
+  Middle(25, TLS.Malformed, "half an alert"::bytes); Middle(26, TLS.Unexpected, "a ticket in the handshake"::bytes);
+  Middle(27, TLS.Unexpected, "a key update in the handshake"::bytes); Middle(28, TLS.Malformed, "an alert of three bytes"::bytes);
+  Middle(29, TLS.Unexpected, "data inside a message"::bytes); Middle(30, TLS.Unexpected, "no protection"::bytes);
+  Middle(31, TLS.BadRecord, "a record of only a tag"::bytes); Middle(32, TLS.Overflow, "a protected record too long"::bytes);
+  Middle(33, TLS.Unexpected, "a protected record of nothing"::bytes)
+END Middles;
+
+(* The server's last message, and data instead of it or behind it. *)
+PROCEDURE Last;
+VAR d: Check.Data; n: INTEGER; one: ARRAY 8 OF BYTE;
+BEGIN
+  Peer.Meet(Aes128); ASSERT(TLS.AcceptPeer(Peer.w.s) = TLS.Ok); Peer.MakeFinished(TRUE, d); Peer.Say(WINDOW(d.bytes, 0, d.used));
+  Ended(Peer.Shake(Room), TLS.BadFinished, FALSE, "a wrong Finished"::bytes);
+  Peer.Meet(Aes128); ASSERT(TLS.AcceptPeer(Peer.w.s) = TLS.Ok); Peer.Send(R.ApplicationData, "early"::bytes, 0);
+  Ended(Peer.Shake(Room), TLS.Unexpected, FALSE, "data before Finished"::bytes);
+  Peer.Meet(Aes128); ASSERT(TLS.AcceptPeer(Peer.w.s) = TLS.Ok); Peer.MakeFinished(FALSE, d); d.bytes[d.used] := 4; INC(d.used);
+  Peer.Say(WINDOW(d.bytes, 0, d.used)); Ended(Peer.Shake(Room), TLS.Unexpected, FALSE, "a message behind Finished"::bytes);
+  Peer.Meet(Aes128); ASSERT(TLS.AcceptPeer(Peer.w.s) = TLS.Ok); Peer.Tell(M.Finished, "00"::bytes);
+  Ended(Peer.Shake(Room), TLS.Malformed, FALSE, "a short Finished"::bytes);
+  (* nothing is read or written before the end of the handshake *)
+  Check.Guard(one); Peer.Meet(Aes128); Peer.Finish; Peer.Send(R.ApplicationData, "early"::bytes, 0);
+  Check.Same(TLS.ReadSome(Peer.w.s, one, n), TLS.NotReady, "before the peer is known"::bytes, "ReadSome"::bytes);
+  Check.Same(TLS.WriteSome(Peer.w.s, one, n), TLS.NotReady, "before the peer is known"::bytes, "WriteSome"::bytes);
+  Check.Same(Peer.Shake(Room), TLS.NeedPeer, "before the peer is known"::bytes, "Handshake"::bytes);
+  Check.Same(TLS.ReadSome(Peer.w.s, one, n), TLS.NotReady, "before the peer is known"::bytes, "ReadSome"::bytes);
+  Check.That(Check.Guarded(one), "before the peer is known"::bytes, "nothing was given out"::bytes);
+  Check.Same(TLS.Suite(Peer.w.s), 0, "before the peer is known"::bytes, "Suite"::bytes);
+  Ended(TLS.Refuse(Peer.w.s, TLS.NotTrusted), TLS.NotTrusted, FALSE, "a peer refused"::bytes)
+END Last;
+
+(* --- the end of a connection -------------------------------------------------- *)
+
+PROCEDURE Ends;
+VAR n, i, type, count, whole: INTEGER;
+BEGIN
+  (* close_notify is an end. The transport's own is not, wherever it comes. *)
+  Peer.Connect(Aes128); Peer.Send(R.ApplicationData, "all"::bytes, 0); Peer.Send(R.Alert, "\u{01}\0"::bytes, 0); Peer.Raw("ignored"::bytes);
+  Check.Same(Peer.Hear(Room, into, n), TLS.PeerClosed, "close_notify"::bytes, "ReadSome"::bytes); Check.Same(n, 3, "close_notify"::bytes, "count"::bytes);
+  TLS.EndInput(Peer.w.s); Check.Same(TLS.ReadSome(Peer.w.s, into, n), TLS.PeerClosed, "close_notify"::bytes, "after the transport's end"::bytes);
+  Check.Same(TLS.WriteSome(Peer.w.s, "still"::bytes, n), TLS.Ok, "close_notify"::bytes, "writing goes on"::bytes); Peer.Collect;
+  Check.That((Peer.Listen(type, count) = TLS.Ok) & (count = 5), "close_notify"::bytes, "what was written"::bytes);
+  Peer.Connect(Aes128); Peer.Send(R.ApplicationData, "all"::bytes, 0); whole := Peer.w.p.count; ASSERT(Bytes.Copy(Peer.w.p.wire, 0, whole, saved, 0));
+  FOR i := 0 TO whole DO
+    Peer.Connect(Aes128); Peer.w.p.count := 0; Peer.Raw(WINDOW(saved, 0, i)); n := 0;
+    IF i = whole THEN Check.Same(Peer.Hear(Room, into, n), TLS.WantRead, "a cut"::bytes, "ReadSome"::bytes); Check.Same(n, 3, "a cut"::bytes, "count"::bytes)
+    ELSE Check.Same(Peer.Hear(Room, into, n), TLS.WantRead, "a cut"::bytes, "ReadSome"::bytes); Check.Same(n, 0, "a cut"::bytes, "count"::bytes)
+    END;
+    TLS.EndInput(Peer.w.s); Ended(TLS.ReadSome(Peer.w.s, into, n), TLS.Truncated, TRUE, "a cut connection"::bytes)
+  END;
+  Peer.Open(Aes128, FALSE); ASSERT(Peer.Shake(Room) = TLS.WantRead); TLS.EndInput(Peer.w.s);
+  Ended(Peer.Shake(Room), TLS.Truncated, TRUE, "a cut handshake"::bytes);
+  (* alerts *)
+  Peer.Connect(Aes128); Peer.Send(R.Alert, "\u{02}\u{28}"::bytes, 0);
+  Check.Same(Peer.Hear(Room, into, n), TLS.PeerAlert, "an alert"::bytes, "ReadSome"::bytes); Check.Same(TLS.Alert(Peer.w.s), 40, "an alert"::bytes, "Alert"::bytes);
+  Peer.Connect(Aes128); Peer.Send(R.Alert, "\u{01}\u{5a}"::bytes, 0); Peer.Send(R.Alert, "\u{01}\0"::bytes, 0);
+  Check.Same(Peer.Hear(Room, into, n), TLS.PeerClosed, "user_canceled"::bytes, "ReadSome"::bytes);
+  Peer.Open(Aes128, FALSE); Peer.Raw("\u{15}\u{03}\u{03}\0\u{02}\u{02}\u{28}"::bytes);
+  Check.Same(Peer.Shake(Room), TLS.PeerAlert, "an alert at once"::bytes, "Handshake"::bytes); Check.Same(TLS.Alert(Peer.w.s), 40, "an alert at once"::bytes, "Alert"::bytes);
+  Peer.Open(Aes128, FALSE); Peer.Raw("\u{15}\u{03}\u{03}\0\u{02}\u{01}\0"::bytes);
+  Check.Same(Peer.Shake(Room), TLS.PeerAlert, "a close at once"::bytes, "Handshake"::bytes); Check.Same(TLS.Alert(Peer.w.s), 0, "a close at once"::bytes, "Alert"::bytes);
+  (* our own *)
+  Peer.Connect(Aes128); Check.Same(TLS.BeginShutdown(Peer.w.s), TLS.Ok, "our close"::bytes, "BeginShutdown"::bytes);
+  Check.Same(TLS.BeginShutdown(Peer.w.s), TLS.Ok, "our close"::bytes, "the second time"::bytes); Peer.Collect;
+  Check.That((Peer.Listen(type, count) = TLS.Ok) & (type = R.Alert) & (count = 2) & (Peer.w.plain[0] = 1) & (Peer.w.plain[1] = 0), "our close"::bytes, "the alert"::bytes);
+  Check.Same(Peer.Listen(type, count), TLS.WantRead, "our close"::bytes, "one alert only"::bytes);
+  Check.Same(TLS.WriteSome(Peer.w.s, "x"::bytes, n), TLS.NotReady, "our close"::bytes, "WriteSome"::bytes);
+  Check.Same(TLS.UpdateKeys(Peer.w.s), TLS.NotReady, "our close"::bytes, "UpdateKeys"::bytes);
+  Peer.Send(R.ApplicationData, "late"::bytes, 0); Peer.Send(R.Alert, "\u{01}\0"::bytes, 0);
+  Check.Same(Peer.Hear(Room, into, n), TLS.PeerClosed, "our close"::bytes, "reading goes on"::bytes); Check.Same(n, 4, "our close"::bytes, "count"::bytes)
+END Ends;
+
+(* --- after the handshake ------------------------------------------------------- *)
+
+PROCEDURE After(message: ARRAY OF BYTE; status: INTEGER; name: ARRAY OF BYTE);
+VAR d: Check.Data; i, n: INTEGER;
+BEGIN
+  Check.Decode(message, d); Peer.Connect(Aes128); Peer.Send(R.Handshake, WINDOW(d.bytes, 0, d.used), 0); Peer.Send(R.ApplicationData, "x"::bytes, 0);
+  IF status = TLS.Ok THEN
+    Check.Same(Peer.Hear(Room, into, n), TLS.WantRead, name, "ReadSome"::bytes); Check.Same(n, 1, name, "count"::bytes);
+    Peer.Connect(Aes128);                                              (* and in pieces of one byte *)
+    FOR i := 0 TO d.used - 1 DO Peer.Send(R.Handshake, WINDOW(d.bytes, i, 1), 0) END; Peer.Send(R.ApplicationData, "x"::bytes, 0);
+    Check.Same(Peer.Hear(Room, into, n), TLS.WantRead, name, "ReadSome, in pieces"::bytes); Check.Same(n, 1, name, "count, in pieces"::bytes)
+  ELSE Ended(Peer.Hear(Room, into, n), status, FALSE, name); Check.Same(n, 0, name, "count"::bytes)
+  END
+END After;
+
+PROCEDURE Afterwards;
+VAR n: INTEGER;
+BEGIN
+  After("0400000f000000010000000201070001090000"::bytes, TLS.Ok, "a ticket"::bytes);
+  After("040000160000000100000002000001090008002a000400000001"::bytes, TLS.Ok, "a ticket with an extension"::bytes);
+  After("0400001e0000000100000002010700010900000400000e0000000100000002000001090000"::bytes, TLS.Malformed, "a ticket of another length"::bytes);
+  After("0400000d00000001000000020000000000"::bytes, TLS.Malformed, "an empty ticket"::bytes);
+  After("0400000c000000010000000200000109"::bytes, TLS.Malformed, "a ticket cut short"::bytes);
+  After("040000120000000100000002000001090004002a0001"::bytes, TLS.Malformed, "a ticket's extension cut short"::bytes);
+  After("04000000"::bytes, TLS.Malformed, "a ticket of nothing"::bytes);
+  After("1800000102"::bytes, TLS.Illegal, "a key update of 2"::bytes); After("180000020000"::bytes, TLS.Malformed, "a long key update"::bytes);
+  After("18000000"::bytes, TLS.Malformed, "an empty key update"::bytes); After("180000010018"::bytes, TLS.Unexpected, "a message behind a key update"::bytes);
+  After("0d00000100"::bytes, TLS.Unexpected, "a request for a certificate"::bytes); After("0200000100"::bytes, TLS.Unexpected, "a new hello"::bytes);
+  Peer.Connect(Aes128); Peer.Raw("\u{14}\u{03}\u{03}\0\u{01}\u{01}"::bytes);
+  Ended(Peer.Hear(Room, into, n), TLS.Unexpected, FALSE, "a ChangeCipherSpec after the handshake"::bytes);
+  Peer.Connect(Aes128); Peer.Send(R.Handshake, "\u{04}\0"::bytes, 0); Peer.Send(R.ApplicationData, "x"::bytes, 0);
+  Ended(Peer.Hear(Room, into, n), TLS.Unexpected, FALSE, "data inside a ticket"::bytes); Check.Same(n, 0, "data inside a ticket"::bytes, "count"::bytes)
+END Afterwards;
+
+PROCEDURE Run*;
+BEGIN Damage; Order; Hellos; Middles; Last; Ends; Afterwards END Run;
+
+END Hostile.

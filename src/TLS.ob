@@ -1,0 +1,812 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+
+(** The client side of a TLS 1.3 connection (RFC 8446), without a socket, a
+    clock or a heap. Bytes from the peer go in with Supply, bytes for the peer
+    come out with Drain, and the program decides when.
+
+    This module holds the protocol. It has no arithmetic for a key exchange
+    and none for signatures: Handshake stops and asks. Whoever answers with
+    AcceptPeer vouches that the peer's signature was checked and that its key
+    is the right one. This module cannot check that they did. A program should
+    not answer by itself, but use a module that stands for one way to trust,
+    such as TLS.Pinned.
+
+    A session is a variable of the program's. It holds one record of each
+    direction and the secrets, so it is large, about 50 KB. Copying one copies
+    the secrets and repeats nonces: never do that. Close wipes it.
+
+    Aliasing: every array of a call must be apart from the others, and none
+    may be part of the session. *)
+MODULE TLS;
+IMPORT SYSTEM, Bytes, W := Crypto.Words, S := TLS.Status, R := TLS.Records, K := TLS.Schedule, M := TLS.Messages;
+
+CONST
+  (* What calls answer. TLS.Status says what each means. *)
+  Ok* = S.Ok; WantRead* = S.WantRead; WantWrite* = S.WantWrite;
+  NeedShare* = S.NeedShare; NeedSecret* = S.NeedSecret; NeedPeer* = S.NeedPeer;
+  PeerClosed* = S.PeerClosed; NoSpace* = S.NoSpace; NotReady* = S.NotReady; InvalidArgument* = S.InvalidArgument;
+  Unavailable* = S.Unavailable; Truncated* = S.Truncated; PeerAlert* = S.PeerAlert; Malformed* = S.Malformed;
+  Unexpected* = S.Unexpected; BadRecord* = S.BadRecord; Overflow* = S.Overflow; Illegal* = S.Illegal;
+  Unsolicited* = S.Unsolicited; Missing* = S.Missing; Version* = S.Version; Downgrade* = S.Downgrade;
+  BadFinished* = S.BadFinished; Exhausted* = S.Exhausted; BadSignature* = S.BadSignature;
+  WrongKeyType* = S.WrongKeyType; WrongKey* = S.WrongKey; WrongProtocol* = S.WrongProtocol; NotTrusted* = S.NotTrusted;
+
+  (** The longest text SignedContent gives. *)
+  MaxSigned* = M.MaxSigned;
+  (** The full-size records AES-GCM may protect under one key, which is where a
+      session changes keys unless SetKeyLimit says sooner. LIMITS.md#key-use *)
+  KeyRecords* = 23726566;
+
+  CloseNotify = 0; UserCanceled = 90;
+
+  (* Where a session stands. *)
+  Idle = 0; SendHello = 1; AwaitHello = 2; AskShare = 3; AskSecret = 4; AwaitExtensions = 5;
+  AwaitCertificate = 6; AwaitVerify = 7; AskPeer = 8; AwaitFinished = 9; Connected = 10;
+
+  (* Where in a NewSessionTicket the next byte is. *)
+  AtTimes = 0; AtNonceSize = 1; AtNonce = 2; AtTicketSize = 3; AtTicket = 4; AtListSize = 5; AtExtension = 6; AtList = 7;
+  AtEnd = 8;
+
+  (* What can wait to be sent at once: a full record of data behind a key
+     update, close_notify and one alert. LIMITS.md#session *)
+  OutRoom = R.MaxWritten + (R.Header + 5 + 17) + 2 * (R.Header + 2 + 17);
+
+TYPE
+  (** What the server showed of itself, as ranges of the work array. With
+      rawKey the one certificate is a SubjectPublicKeyInfo. Read the entries
+      with TLS.Messages.NextCertificate. *)
+  Peer* = RECORD
+    certificates*, signature*: Bytes.Range;
+    scheme*: INTEGER;
+    rawKey*: BOOLEAN
+  END;
+
+  (** One connection. Extend it with what a way to trust needs to remember. *)
+  Session* = RECORD
+    state, failure, alert: INTEGER;
+    reader: R.Reader; writer: R.Writer;
+    input: ARRAY R.MaxRecord OF BYTE; have: INTEGER;            (* the record that is arriving *)
+    plain: ARRAY R.MostSize OF BYTE; type, at, end: INTEGER;    (* the opened one, as far as unread *)
+    output: ARRAY OutRoom OF BYTE; sent, queued: INTEGER;
+    transcript: K.Transcript; keys: K.Keys;
+    client, server: K.Traffic; exporter: K.Exporter;
+    (* the handshake, in work: *)
+    hello, flight: INTEGER;                     (* the end of our ClientHello, and how much of it has gone *)
+    message, filled: INTEGER;                   (* the message that is arriving, and its end so far *)
+    needed: INTEGER;
+    asked: M.Hello; suite: INTEGER; agreed: M.Agreed; peer: Peer;
+    signed: ARRAY K.MaxHash OF BYTE;            (* the transcript's digest that the server signs *)
+    protocol: ARRAY M.MaxProtocol OF BYTE; protocolSize: INTEGER;
+    retried, first, compatible, requested: BOOLEAN;
+    (* afterwards: *)
+    limit, padding: INTEGER;
+    owes, asks: BOOLEAN;                        (* a key update has to go out, and asks for one back *)
+    awaits: BOOLEAN;                            (* one was asked for *)
+    closed, peerClosed, ended: BOOLEAN;
+    head: ARRAY M.Header OF BYTE; headed, body: INTEGER;        (* a message after the handshake *)
+    part, value, left, list: INTEGER            (* where in a ticket it is *)
+  END;
+
+(* --- ending -------------------------------------------------------------- *)
+
+PROCEDURE WipeSecrets(VAR s: Session);
+BEGIN
+  K.Wipe(s.keys); K.Wipe(s.client); K.Wipe(s.server); K.Wipe(s.exporter); K.Forget(s.transcript);
+  R.ResetReader(s.reader); R.ResetWriter(s.writer);
+  SYSTEM.WIPE(s.plain); s.at := 0; s.end := 0
+END WipeSecrets;
+
+(* Queues a record. There is always room: see OutRoom. *)
+PROCEDURE Queue(VAR s: Session; type: INTEGER; content: ARRAY OF BYTE; padding: INTEGER): INTEGER;
+BEGIN RETURN R.Write(s.writer, type, content, padding, s.first, s.output, s.queued) END Queue;
+
+PROCEDURE QueueAlert(VAR s: Session; alert: INTEGER): INTEGER;
+VAR bytes: ARRAY 2 OF BYTE;              (* LIMITS.md#session *)
+BEGIN
+  IF (alert = CloseNotify) THEN bytes[0] := 1 ELSE bytes[0] := 2 END;
+  bytes[1] := alert
+  RETURN Queue(s, R.Alert, bytes, 0)
+END QueueAlert;
+
+(* Ends the session for a reason, tells the peer if it has heard from us, and
+   leaves no secret behind. *)
+PROCEDURE Fail(VAR s: Session; status: INTEGER): INTEGER;
+VAR alert, ignored: INTEGER;
+BEGIN
+  IF s.failure = Ok THEN
+    alert := S.AlertFor(status);
+    IF alert >= 0 THEN
+      s.alert := alert;
+      IF (s.state > SendHello) & ~s.closed THEN ignored := QueueAlert(s, alert) END
+    END;
+    s.failure := status; WipeSecrets(s)
+  END
+  RETURN s.failure
+END Fail;
+
+(** Ends a session and wipes everything in it, whatever state it is in. Bytes
+    that still wait to be sent are gone: Drain them first if the peer should
+    have them. *)
+PROCEDURE Close*(VAR s: Session);
+BEGIN
+  WipeSecrets(s); SYSTEM.WIPE(s.input); SYSTEM.WIPE(s.output); SYSTEM.WIPE(s.protocol);
+  s.state := Idle; s.failure := Ok; s.alert := -1;
+  s.have := 0; s.sent := 0; s.queued := 0; s.protocolSize := 0; s.needed := 0
+END Close;
+
+(* --- beginning ------------------------------------------------------------ *)
+
+(** Begins a connection with the ClientHello in the first size bytes of work,
+    as TLS.Messages.WriteClientHello makes it. Whatever the session was before
+    is wiped. work belongs to the handshake until that is done: pass the same
+    bytes to every call that takes it, and leave them alone. It holds the
+    server's certificates, so how long it has to be depends on them. When it
+    is too short Handshake says NoSpace, and Needed how much is enough. Move
+    its content into the front of a longer one and go on.
+
+    InvalidArgument: not such a message. The session is then closed. *)
+PROCEDURE Start*(VAR s: Session; work: ARRAY OF BYTE; size: INTEGER): INTEGER;
+VAR status: INTEGER; range: Bytes.Range; offer: M.Offer;
+BEGIN
+  Close(s);
+  range.start := 0; range.count := size; status := M.ReadClientHello(work, range, offer);
+  IF (status = Ok) & offer.cookie THEN status := InvalidArgument END;
+  IF status = Ok THEN
+    s.state := SendHello; s.hello := size; s.flight := 0; s.message := size; s.filled := size;
+    s.retried := FALSE; s.first := TRUE; s.requested := FALSE; s.compatible := offer.session.count > 0;
+    s.limit := KeyRecords; s.padding := 1; s.owes := FALSE; s.asks := FALSE; s.awaits := FALSE;
+    s.closed := FALSE; s.peerClosed := FALSE; s.ended := FALSE; s.headed := 0; s.body := 0;
+    K.Begin(s.transcript); K.Add(s.transcript, WINDOW(work, 0, size))
+  END
+  RETURN status
+END Start;
+
+(* --- the wire --------------------------------------------------------------- *)
+
+(** How many bytes wait for Drain. Ask after every other call: reading can
+    cause an answer, and a failure an alert. *)
+PROCEDURE Pending*(VAR s: Session): INTEGER;
+BEGIN RETURN s.queued - s.sent END Pending;
+
+(** Moves as many of the bytes that wait to be sent as fit into dst, and count
+    says how many. Send them in order. Bytes wait after a failure too, if there
+    is an alert to send. *)
+PROCEDURE Drain*(VAR s: Session; VAR dst: ARRAY OF BYTE; VAR count: INTEGER);
+VAR n: INTEGER; ok: BOOLEAN;
+BEGIN
+  n := s.queued - s.sent; IF n > LEN(dst) THEN n := LEN(dst) END;
+  ok := Bytes.Copy(s.output, s.sent, n, dst, 0); ASSERT(ok);
+  s.sent := s.sent + n; count := n;
+  IF s.sent = s.queued THEN s.sent := 0; s.queued := 0 END
+END Drain;
+
+(* Whether the record that is arriving is whole, and how many bytes more it
+   takes to know or to have it. *)
+PROCEDURE Arrived(VAR s: Session; VAR more: INTEGER): INTEGER;
+VAR status, size: INTEGER;
+BEGIN
+  status := R.Need(s.reader, WINDOW(s.input, 0, s.have), size);
+  IF status = Ok THEN more := size - s.have ELSE more := 0 END
+  RETURN status
+END Arrived;
+
+(** Takes bytes that came from the peer. They may end anywhere. used says how
+    many were taken: at most those of one record, so when some are left call
+    Handshake or ReadSome, and supply the rest after that. What comes after
+    the peer's close_notify is taken and thrown away.
+
+    Answers Ok, NotReady before Start, or the failure that a record's header
+    showed or that the session had, and then used is 0 unless this call took
+    the bytes that showed it. *)
+PROCEDURE Supply*(VAR s: Session; src: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+VAR status, more, n: INTEGER; ok: BOOLEAN;
+BEGIN
+  used := 0; status := s.failure;
+  IF status # Ok THEN
+  ELSIF s.state = Idle THEN status := NotReady
+  ELSIF s.peerClosed THEN used := LEN(src)
+  ELSE
+    status := Arrived(s, more);
+    WHILE (status = Ok) & (more > 0) & (used < LEN(src)) DO
+      n := LEN(src) - used; IF n > more THEN n := more END;
+      ok := Bytes.Copy(src, used, n, s.input, s.have); ASSERT(ok);
+      s.have := s.have + n; used := used + n; status := Arrived(s, more)
+    END;
+    IF status # Ok THEN status := Fail(s, status) END
+  END
+  RETURN status
+END Supply;
+
+(** Says that the transport has ended: no more bytes will come. Once what was
+    supplied has been read, Handshake and ReadSome answer Truncated, unless
+    the peer had closed in order. A transport that ends proves nothing: an
+    attacker can end it too. *)
+PROCEDURE EndInput*(VAR s: Session);
+BEGIN s.ended := TRUE END EndInput;
+
+(* Opens the next record that means something: Ok, with its type and content in
+   the session, WantRead, PeerClosed, or a failure. *)
+PROCEDURE NextRecord(VAR s: Session): INTEGER;
+VAR status, more, count: INTEGER; again: BOOLEAN;
+BEGIN
+  REPEAT
+    again := FALSE;
+    IF s.peerClosed THEN status := PeerClosed
+    ELSE
+      status := Arrived(s, more);
+      IF (status = Ok) & (more > 0) THEN
+        IF s.ended THEN status := Truncated ELSE status := WantRead END
+      ELSIF status = Ok THEN
+        s.at := 0; s.end := 0;
+        status := R.Read(s.reader, WINDOW(s.input, 0, s.have), s.plain, s.type, count); s.have := 0;
+        IF status # Ok THEN
+        ELSIF s.type = R.ChangeCipherSpec THEN
+          IF s.state = Connected THEN status := Unexpected ELSE again := TRUE END
+        ELSIF s.type = R.Alert THEN
+          IF count # 2 THEN status := Malformed
+          ELSIF s.plain[1] = CloseNotify THEN s.peerClosed := TRUE; again := TRUE
+          ELSIF s.plain[1] = UserCanceled THEN again := TRUE        (* close_notify follows it *)
+          ELSE s.alert := s.plain[1]; status := PeerAlert
+          END
+        ELSE s.end := count
+        END
+      END
+    END
+  UNTIL ~again;
+  IF S.Failed(status) THEN status := Fail(s, status) END
+  RETURN status
+END NextRecord;
+
+(* --- the handshake ----------------------------------------------------------- *)
+
+(* Gathers the next message in work, from s.message to s.filled. *)
+PROCEDURE Gather(VAR s: Session; VAR work: ARRAY OF BYTE; VAR type: INTEGER): INTEGER;
+VAR status, size, n: INTEGER; done, ok: BOOLEAN;
+BEGIN
+  status := Ok; done := FALSE;
+  WHILE (status = Ok) & ~done DO
+    M.Need(WINDOW(work, s.message, s.filled - s.message), type, size);
+    n := size - (s.filled - s.message);
+    IF n = 0 THEN done := TRUE
+    ELSIF s.message + size > LEN(work) THEN status := NoSpace; s.needed := s.message + size
+    ELSIF s.at = s.end THEN
+      status := NextRecord(s);
+      IF status = PeerClosed THEN s.alert := CloseNotify; status := Fail(s, PeerAlert)
+      ELSIF (status = Ok) & (s.type # R.Handshake) THEN status := Fail(s, Unexpected)
+      END
+    ELSE
+      IF n > s.end - s.at THEN n := s.end - s.at END;
+      ok := Bytes.Copy(s.plain, s.at, n, work, s.filled); ASSERT(ok);
+      s.at := s.at + n; s.filled := s.filled + n
+    END
+  END
+  RETURN status
+END Gather;
+
+(* The message that Gather completed. *)
+PROCEDURE Arriving(VAR s: Session; VAR range: Bytes.Range);
+BEGIN range.start := s.message; range.count := s.filled - s.message END Arriving;
+
+(* The message is part of the handshake now. Its bytes stay in work when keep
+   is TRUE, and otherwise make room for the next. *)
+PROCEDURE Accept(VAR s: Session; work: ARRAY OF BYTE; keep: BOOLEAN);
+BEGIN
+  K.Add(s.transcript, WINDOW(work, s.message, s.filled - s.message));
+  IF keep THEN s.message := s.filled ELSE s.filled := s.message END
+END Accept;
+
+PROCEDURE ProtectReader(VAR s: Session);
+VAR keys: K.RecordKeys;
+BEGIN K.RecordKey(s.server, keys); R.ProtectReader(s.reader, keys.key, keys.iv) END ProtectReader;
+
+PROCEDURE ProtectWriter(VAR s: Session);
+VAR keys: K.RecordKeys;
+BEGIN K.RecordKey(s.client, keys); R.ProtectWriter(s.writer, keys.key, keys.iv) END ProtectWriter;
+
+(* The record that old middleboxes want to see (RFC 8446 D.4). *)
+PROCEDURE QueueCompatible(VAR s: Session): INTEGER;
+VAR one: ARRAY 1 OF BYTE;
+BEGIN one[0] := 1 RETURN Queue(s, R.ChangeCipherSpec, one, 0) END QueueCompatible;
+
+(* The next record of a ClientHello. *)
+PROCEDURE StepSend(VAR s: Session; work: ARRAY OF BYTE): INTEGER;
+VAR status, n: INTEGER;
+BEGIN
+  n := s.hello - s.flight; IF n > R.MaxContent THEN n := R.MaxContent END;
+  status := Queue(s, R.Handshake, WINDOW(work, s.flight, n), 0); s.flight := s.flight + n;
+  IF s.flight = s.hello THEN s.first := FALSE; s.state := AwaitHello END
+  RETURN status
+END StepSend;
+
+(* Puts the second ClientHello in place of the first. *)
+PROCEDURE Second(VAR s: Session; VAR work: ARRAY OF BYTE; share: ARRAY OF BYTE): INTEGER;
+VAR status, used: INTEGER; first: Bytes.Range; ok: BOOLEAN;
+BEGIN
+  first.start := 0; first.count := s.hello; used := s.filled;
+  status := M.WriteSecondHello(work, first, s.asked, share, used);
+  IF status = Ok THEN
+    s.hello := used - s.filled; ok := Bytes.Move(work, s.filled, s.hello, 0); ASSERT(ok);
+    s.message := s.hello; s.filled := s.hello; s.flight := 0; s.state := SendHello;
+    K.Add(s.transcript, WINDOW(work, 0, s.hello));
+    IF s.compatible THEN status := QueueCompatible(s) END
+  ELSIF status = NoSpace THEN
+    s.needed := s.filled + s.hello + LEN(share) + s.asked.cookie.count + 16    (* the heads of two extensions. LIMITS.md#session *)
+  END
+  RETURN status
+END Second;
+
+PROCEDURE StepHello(VAR s: Session; VAR work: ARRAY OF BYTE): INTEGER;
+VAR status, type: INTEGER; range, mine: Bytes.Range; offer: M.Offer; hello: M.Hello;
+BEGIN
+  status := Gather(s, work, type);
+  IF status = Ok THEN
+    Arriving(s, range); mine.start := 0; mine.count := s.hello;
+    status := M.ReadClientHello(work, mine, offer);
+    IF status = Ok THEN status := M.ReadServerHello(work, range, offer, hello) END;
+    IF status # Ok THEN
+    ELSIF (s.at # s.end) OR hello.retry & s.retried THEN status := Unexpected
+    ELSIF s.retried & (hello.suite # s.suite) THEN status := Illegal
+    END;
+    IF status # Ok THEN status := Fail(s, status)
+    ELSE
+      s.suite := hello.suite; s.asked := hello; K.Choose(s.transcript, s.suite);
+      IF hello.retry THEN K.Retry(s.transcript); s.retried := TRUE; s.state := AskShare
+      ELSE s.state := AskSecret
+      END;
+      Accept(s, work, TRUE)
+    END
+  END
+  RETURN status
+END StepHello;
+
+PROCEDURE StepExtensions(VAR s: Session; VAR work: ARRAY OF BYTE): INTEGER;
+VAR status, type: INTEGER; range, mine: Bytes.Range; offer: M.Offer; ok: BOOLEAN;
+BEGIN
+  status := Gather(s, work, type);
+  IF status = Ok THEN
+    Arriving(s, range); mine.start := 0; mine.count := s.hello;
+    status := M.ReadClientHello(work, mine, offer);
+    IF status = Ok THEN status := M.ReadEncryptedExtensions(work, range, offer, s.agreed) END;
+    IF status # Ok THEN status := Fail(s, status)
+    ELSE
+      s.protocolSize := s.agreed.protocol.count;
+      ok := Bytes.Copy(work, s.agreed.protocol.start, s.protocolSize, s.protocol, 0); ASSERT(ok);
+      IF (s.agreed.size > 0) & (s.agreed.size < s.writer.size) THEN s.writer.size := s.agreed.size END;
+      s.state := AwaitCertificate; Accept(s, work, FALSE)
+    END
+  END
+  RETURN status
+END StepExtensions;
+
+PROCEDURE StepCertificate(VAR s: Session; VAR work: ARRAY OF BYTE): INTEGER;
+VAR status, type: INTEGER; range, mine: Bytes.Range; offer: M.Offer;
+BEGIN
+  status := Gather(s, work, type);
+  IF status = Ok THEN
+    Arriving(s, range); mine.start := 0; mine.count := s.hello;
+    status := M.ReadClientHello(work, mine, offer);
+    IF status # Ok THEN
+    ELSIF (type = M.CertificateRequest) & (s.state = AwaitCertificate) & ~s.requested THEN
+      status := M.ReadCertificateRequest(work, range);
+      IF status = Ok THEN s.requested := TRUE; Accept(s, work, FALSE) END
+    ELSIF s.state = AwaitCertificate THEN
+      status := M.ReadCertificate(work, range, offer, s.agreed, s.peer.certificates);
+      IF status = Ok THEN
+        s.peer.rawKey := s.agreed.rawKey; s.state := AwaitVerify; Accept(s, work, TRUE);
+        K.Digest(s.transcript, WINDOW(s.signed, 0, K.HashSize(s.suite)))
+      END
+    ELSE
+      status := M.ReadCertificateVerify(work, range, offer, s.peer.scheme, s.peer.signature);
+      IF status = Ok THEN s.state := AskPeer; Accept(s, work, TRUE) END
+    END;
+    IF status # Ok THEN status := Fail(s, status) END
+  END
+  RETURN status
+END StepCertificate;
+
+(* Our last messages: no certificate, if one was asked for, and Finished. *)
+PROCEDURE Answer(VAR s: Session): INTEGER;
+VAR digest, verify: ARRAY K.MaxHash OF BYTE; flight: ARRAY 8 + M.Header + K.MaxHash OF BYTE;     (* LIMITS.md#session *)
+    status, used, size: INTEGER;
+BEGIN
+  size := K.HashSize(s.suite); used := 0; status := Ok;
+  IF s.compatible & ~s.retried THEN status := QueueCompatible(s) END;
+  IF s.requested THEN flight[0] := M.Certificate; flight[3] := 4; used := 8; K.Add(s.transcript, WINDOW(flight, 0, used)) END;
+  K.Digest(s.transcript, WINDOW(digest, 0, size));
+  K.Finished(s.client, WINDOW(digest, 0, size), WINDOW(verify, 0, size));
+  IF status = Ok THEN status := M.WriteFinished(WINDOW(verify, 0, size), flight, used) END;
+  IF status = Ok THEN status := Queue(s, R.Handshake, WINDOW(flight, 0, used), 0) END
+  RETURN status
+END Answer;
+
+PROCEDURE StepFinished(VAR s: Session; VAR work: ARRAY OF BYTE): INTEGER;
+VAR status, type, size: INTEGER; range, verify: Bytes.Range; digest: ARRAY K.MaxHash OF BYTE; next: K.Traffic;
+BEGIN
+  status := Gather(s, work, type);
+  IF status = Ok THEN
+    Arriving(s, range); size := K.HashSize(s.suite);
+    status := M.ReadFinished(work, range, size, verify);
+    IF status = Ok THEN
+      K.Digest(s.transcript, WINDOW(digest, 0, size));
+      IF ~K.CheckFinished(s.server, WINDOW(digest, 0, size), WINDOW(work, verify.start, verify.count)) THEN status := BadFinished
+      ELSIF s.at # s.end THEN status := Unexpected
+      END
+    END;
+    IF status = Ok THEN
+      Accept(s, work, FALSE); K.Digest(s.transcript, WINDOW(digest, 0, size));
+      status := Answer(s)
+    END;
+    IF status = Ok THEN
+      K.Finish(s.keys, WINDOW(digest, 0, size), next, s.server, s.exporter); s.client := next; K.Wipe(next);
+      ProtectReader(s); ProtectWriter(s); K.Forget(s.transcript); s.state := Connected
+    ELSE status := Fail(s, status)
+    END
+  END
+  RETURN status
+END StepFinished;
+
+(** Takes the handshake as far as it goes with what is there. Answers:
+
+      Ok          the connection stands: ReadSome and WriteSome may begin
+      WantWrite   Drain what waits, send it, and call again
+      WantRead    Supply more, and call again
+      NeedShare   see Share, and give one with Retry
+      NeedSecret  see Share, and give the secret with Agree
+      NeedPeer    see GetPeer and SignedContent, and end with AcceptPeer or Refuse
+      NoSpace     work is too short: see Needed
+      NotReady    before Start
+      InvalidArgument  work is shorter than it was
+
+    or the failure that ended the session. PeerAlert is one of them, for a
+    close_notify too: Alert is 0 then. *)
+PROCEDURE Handshake*(VAR s: Session; VAR work: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER; done: BOOLEAN;
+BEGIN
+  status := s.failure; done := status # Ok;
+  IF ~done & (s.state < Connected) THEN
+    IF s.state = Idle THEN status := NotReady ELSIF LEN(work) < s.filled THEN status := InvalidArgument END;
+    done := status # Ok
+  END;
+  WHILE ~done DO
+    IF Pending(s) > 0 THEN status := WantWrite; done := TRUE
+    ELSIF s.state = Connected THEN done := TRUE
+    ELSE
+      CASE s.state OF
+        SendHello: status := StepSend(s, work)
+      | AwaitHello: status := StepHello(s, work)
+      | AskShare: IF s.asked.group = 0 THEN status := Second(s, work, ""::bytes) ELSE status := NeedShare END
+      | AskSecret: status := NeedSecret
+      | AwaitExtensions: status := StepExtensions(s, work)
+      | AwaitCertificate, AwaitVerify: status := StepCertificate(s, work)
+      | AskPeer: status := NeedPeer
+      | AwaitFinished: status := StepFinished(s, work)
+      END;
+      done := status # Ok
+    END
+  END
+  RETURN status
+END Handshake;
+
+(** How many bytes work has to have, after NoSpace. A later message may need more. *)
+PROCEDURE Needed*(VAR s: Session): INTEGER;
+BEGIN RETURN s.needed END Needed;
+
+(* What keeps a call from belonging here, or Ok. *)
+PROCEDURE Asked(VAR s: Session; here: BOOLEAN): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := s.failure; IF (status = Ok) & ~here THEN status := NotReady END
+  RETURN status
+END Asked;
+
+(** After NeedShare: the group the server wants a share of, and an empty range.
+    After NeedSecret: the group, and the server's share as a range of work. At
+    any other time NotReady or the failure, and nothing changes. *)
+PROCEDURE Share*(VAR s: Session; VAR group: INTEGER; VAR share: Bytes.Range): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Asked(s, (s.state = AskShare) OR (s.state = AskSecret));
+  IF status = Ok THEN group := s.asked.group; share := s.asked.share END
+  RETURN status
+END Share;
+
+(** After NeedShare: gives this client's public key for the group that Share
+    named. Then go on with Handshake. NoSpace: as for Handshake, try again with
+    a longer work. NotReady, InvalidArgument or the failure change nothing. *)
+PROCEDURE Retry*(VAR s: Session; VAR work: ARRAY OF BYTE; share: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Asked(s, (s.state = AskShare) & (s.asked.group # 0));
+  IF (status = Ok) & ((LEN(share) = 0) OR (LEN(work) < s.filled)) THEN status := InvalidArgument END;
+  IF status = Ok THEN status := Second(s, work, share) END
+  RETURN status
+END Retry;
+
+(** After NeedSecret: gives the shared secret, as RFC 8446 7.4 has it for the
+    group. It is copied into the key schedule: wipe yours. All zeros is what a
+    bad share makes of X25519, and ends the session with Illegal. Then go on
+    with Handshake. NotReady, InvalidArgument for an empty secret, or the
+    failure change nothing. *)
+PROCEDURE Agree*(VAR s: Session; shared: ARRAY OF BYTE): INTEGER;
+VAR status, i, any, size: INTEGER; digest: ARRAY K.MaxHash OF BYTE;
+BEGIN
+  status := Asked(s, s.state = AskSecret); any := 0;
+  FOR i := 0 TO LEN(shared) - 1 DO any := W.Or(any, shared[i]) END;
+  IF status # Ok THEN
+  ELSIF LEN(shared) = 0 THEN status := InvalidArgument
+  ELSIF any = 0 THEN status := Fail(s, Illegal)
+  ELSE
+    size := K.HashSize(s.suite); K.Digest(s.transcript, WINDOW(digest, 0, size));
+    K.Start(s.keys, s.suite); K.Agree(s.keys, shared, WINDOW(digest, 0, size), s.client, s.server);
+    ProtectReader(s); ProtectWriter(s); s.state := AwaitExtensions
+  END
+  RETURN status
+END Agree;
+
+(** After NeedPeer: what the server showed. The ranges are of work, and stay
+    good as long as work is left alone. Otherwise NotReady or the failure. *)
+PROCEDURE GetPeer*(VAR s: Session; VAR peer: Peer): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Asked(s, s.state = AskPeer); IF status = Ok THEN peer := s.peer END
+  RETURN status
+END GetPeer;
+
+(** After NeedPeer: appends the bytes that the server's signature has to
+    cover, at most MaxSigned, to dst from used on. NotReady, NoSpace,
+    InvalidArgument for a used outside dst, or the failure change nothing. *)
+PROCEDURE SignedContent*(VAR s: Session; VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Asked(s, s.state = AskPeer);
+  IF status = Ok THEN status := M.SignedContent(WINDOW(s.signed, 0, K.HashSize(s.suite)), dst, used) END
+  RETURN status
+END SignedContent;
+
+(** After NeedPeer: declares that the signature over SignedContent holds under
+    the key of the first certificate, and that this key belongs to whom the
+    program means to talk to. Without both checks an attacker is let in, and
+    nothing later will show it. Then go on with Handshake. NotReady or the
+    failure change nothing. *)
+PROCEDURE AcceptPeer*(VAR s: Session): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Asked(s, s.state = AskPeer); IF status = Ok THEN s.state := AwaitFinished END
+  RETURN status
+END AcceptPeer;
+
+(** Ends the session for a reason of the caller's: a failure from TLS.Status,
+    such as WrongKey, or Unavailable when it cannot give what Handshake asks
+    for. The peer gets the alert that goes with it, if it has heard from us.
+    Answers the failure that the session has now, or InvalidArgument when
+    status is not a failure. *)
+PROCEDURE Refuse*(VAR s: Session; status: INTEGER): INTEGER;
+BEGIN
+  IF S.Failed(status) THEN status := Fail(s, status) ELSE status := InvalidArgument END
+  RETURN status
+END Refuse;
+
+(* --- afterwards ----------------------------------------------------------- *)
+
+(* Sends the key update that is owed, once nothing else waits. *)
+PROCEDURE Settle(VAR s: Session): INTEGER;
+VAR status: INTEGER; update: ARRAY M.Header + 1 OF BYTE;
+BEGIN
+  status := Ok;
+  IF s.owes & (Pending(s) = 0) & ~s.closed THEN
+    update[0] := M.KeyUpdate; update[3] := 1; update[4] := ORD(s.asks);
+    status := Queue(s, R.Handshake, update, 0);
+    IF status = Ok THEN
+      K.Update(s.client); ProtectWriter(s);
+      s.awaits := s.awaits OR s.asks; s.asks := FALSE; s.owes := FALSE
+    ELSE status := Fail(s, status)
+    END
+  END
+  RETURN status
+END Settle;
+
+(* Takes one byte of a NewSessionTicket. A client that resumes no session has
+   no use for one, but its form is judged. *)
+PROCEDURE Ticket(VAR s: Session; byte: INTEGER): INTEGER;
+VAR status, value: INTEGER;
+BEGIN
+  status := Ok; s.value := (s.value * 256 + byte) MOD 10000H; DEC(s.left);        (* LIMITS.md#wire *)
+  IF s.part >= AtExtension THEN DEC(s.list) END;
+  WHILE (status = Ok) & (s.left = 0) & (s.part < AtEnd) DO
+    value := s.value; s.value := 0;
+    CASE s.part OF
+      AtTimes: s.left := 1; s.part := AtNonceSize         (* lifetime and age: then the nonce's length *)
+    | AtNonceSize: s.left := value; s.part := AtNonce
+    | AtNonce: s.left := 2; s.part := AtTicketSize        (* the nonce: then the ticket's length *)
+    | AtTicketSize: s.left := value; s.part := AtTicket; IF value = 0 THEN status := Malformed END
+    | AtTicket: s.left := 2; s.part := AtListSize         (* the ticket: then the extensions' length *)
+    | AtListSize: s.list := value; s.part := AtList; IF value # s.body THEN status := Malformed END
+    | AtExtension: s.left := value; s.part := AtList; IF value > s.list THEN status := Malformed END
+    | AtList: IF s.list = 0 THEN s.part := AtEnd
+      ELSIF s.list < 4 THEN status := Malformed           (* LIMITS.md#wire *)
+      ELSE s.left := 4; s.part := AtExtension
+      END
+    END
+  END;
+  IF (status = Ok) & (s.body = 0) & (s.part < AtEnd) THEN status := Malformed END
+  RETURN status
+END Ticket;
+
+(* Takes the messages in the record just opened. They may go on in the next. *)
+PROCEDURE Later(VAR s: Session): INTEGER;
+VAR status, type, size, byte: INTEGER;
+BEGIN
+  status := Ok;
+  WHILE (status = Ok) & (s.at < s.end) DO
+    byte := s.plain[s.at]; INC(s.at);
+    IF s.headed < M.Header THEN
+      s.head[s.headed] := byte; INC(s.headed);
+      IF s.headed = M.Header THEN
+        M.Need(s.head, type, size); s.body := size - M.Header; s.part := AtTimes; s.left := 8; s.value := 0; s.list := 0;
+        IF (type # M.KeyUpdate) & (type # M.NewSessionTicket) THEN status := Unexpected
+        ELSIF (s.body = 0) OR (type = M.KeyUpdate) & (s.body # 1) THEN status := Malformed
+        END
+      END
+    ELSE
+      DEC(s.body);
+      IF s.head[0] = M.NewSessionTicket THEN status := Ticket(s, byte)
+      ELSIF byte > 1 THEN status := Illegal
+      ELSIF s.at # s.end THEN status := Unexpected          (* the rest is under a key that is gone *)
+      ELSE
+        K.Update(s.server); ProtectReader(s); s.awaits := FALSE; s.owes := s.owes OR (byte = 1)
+      END;
+      IF s.body = 0 THEN s.headed := 0 END
+    END
+  END;
+  IF status # Ok THEN status := Fail(s, status) END
+  RETURN status
+END Later;
+
+(** Moves data from the peer into dst, and count says how much: at least one
+    byte with Ok, and none otherwise. Answers WantRead, PeerClosed after the
+    peer's close_notify, NotReady before Handshake has said Ok, NoSpace for an
+    empty dst, or the failure, Truncated among them. Data that came before a
+    failure is given out before it is reported. *)
+PROCEDURE ReadSome*(VAR s: Session; VAR dst: ARRAY OF BYTE; VAR count: INTEGER): INTEGER;
+VAR status, n: INTEGER; ok: BOOLEAN;
+BEGIN
+  count := 0; status := Asked(s, s.state = Connected);
+  IF (status = Ok) & (LEN(dst) = 0) THEN status := NoSpace END;
+  WHILE (status = Ok) & (count = 0) DO
+    IF s.at < s.end THEN
+      n := s.end - s.at; IF n > LEN(dst) THEN n := LEN(dst) END;
+      ok := Bytes.Copy(s.plain, s.at, n, dst, 0); ASSERT(ok); s.at := s.at + n; count := n
+    ELSE
+      status := NextRecord(s);
+      IF status # Ok THEN
+      ELSIF s.type = R.Handshake THEN status := Later(s)
+      ELSIF s.headed > 0 THEN status := Fail(s, Unexpected)        (* inside a message *)
+      END;
+      IF (status = Ok) & (R.Opened(s.reader) >= s.limit) & ~s.awaits THEN s.owes := TRUE; s.asks := TRUE END;
+      IF status = Ok THEN status := Settle(s) END
+    END
+  END
+  RETURN status
+END ReadSome;
+
+(** Protects data for the peer as one record, and count says how many bytes of
+    src went in: some with Ok, unless src is empty, and none otherwise. Then
+    Drain. WantWrite: the record before still waits. NotReady: before
+    Handshake has said Ok, or after BeginShutdown. Or the failure. *)
+PROCEDURE WriteSome*(VAR s: Session; src: ARRAY OF BYTE; VAR count: INTEGER): INTEGER;
+VAR status, n, whole: INTEGER;
+BEGIN
+  count := 0; status := Asked(s, (s.state = Connected) & ~s.closed);
+  IF (status = Ok) & (Pending(s) > 0) THEN status := WantWrite END;
+  IF (status = Ok) & (LEN(src) > 0) THEN
+    s.owes := s.owes OR (R.Written(s.writer) + 1 >= s.limit);      (* leave one record for the update itself *)
+    status := Settle(s);
+    IF status = Ok THEN
+      n := s.writer.size - 1; IF n > LEN(src) THEN n := LEN(src) END;
+      whole := (n + s.padding) DIV s.padding * s.padding;
+      IF whole > s.writer.size THEN whole := s.writer.size END;
+      status := Queue(s, R.ApplicationData, WINDOW(src, 0, n), whole - n - 1);
+      IF status = Ok THEN count := n ELSE status := Fail(s, status) END
+    END
+  END
+  RETURN status
+END WriteSome;
+
+(** From now on hides the length of data by filling records up to a multiple of
+    block bytes, as far as records go. 1 turns that off, as Start does. Alerts
+    and key updates are not padded. InvalidArgument: outside 1 to 16385. *)
+PROCEDURE SetPadding*(VAR s: Session; block: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Asked(s, s.state # Idle);
+  IF (status = Ok) & ((block < 1) OR (block > R.MostSize)) THEN status := InvalidArgument END;
+  IF status = Ok THEN s.padding := block END
+  RETURN status
+END SetPadding;
+
+(** Changes keys after fewer records than KeyRecords, in both directions: the
+    peer is asked to change its own. InvalidArgument: outside 2 to KeyRecords. *)
+PROCEDURE SetKeyLimit*(VAR s: Session; records: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Asked(s, s.state # Idle);
+  IF (status = Ok) & ((records < 2) OR (records > KeyRecords)) THEN status := InvalidArgument END;      (* LIMITS.md#key-use *)
+  IF status = Ok THEN s.limit := records END
+  RETURN status
+END SetKeyLimit;
+
+(** Changes the key for sending now, and asks the peer to change its own. The
+    session does this by itself after KeyRecords records. Then Drain.
+    WantWrite: something still waits. NotReady as for WriteSome. *)
+PROCEDURE UpdateKeys*(VAR s: Session): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Asked(s, (s.state = Connected) & ~s.closed);
+  IF (status = Ok) & (Pending(s) > 0) THEN status := WantWrite END;
+  IF status = Ok THEN s.owes := TRUE; s.asks := TRUE; status := Settle(s) END
+  RETURN status
+END UpdateKeys;
+
+(** Tells the peer that no more data will come from here. Then Drain. Reading
+    goes on until PeerClosed. A second call does nothing. NotReady: before
+    Handshake has said Ok. Close the session then. *)
+PROCEDURE BeginShutdown*(VAR s: Session): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Asked(s, s.state = Connected);
+  IF (status = Ok) & ~s.closed THEN
+    status := QueueAlert(s, CloseNotify);
+    IF status = Ok THEN s.closed := TRUE; K.Wipe(s.client); R.ResetWriter(s.writer) ELSE status := Fail(s, status) END
+  END
+  RETURN status
+END BeginShutdown;
+
+(* --- what was settled --------------------------------------------------------- *)
+
+(** The application protocol the server chose, count bytes in dst, or 0 when it
+    chose none. From NeedPeer on, but only with Ok from Handshake is it certain.
+    NotReady, NoSpace and the failure set count to 0 and leave dst alone. *)
+PROCEDURE Protocol*(VAR s: Session; VAR dst: ARRAY OF BYTE; VAR count: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  count := 0; status := Asked(s, s.state >= AskPeer);
+  IF (status = Ok) & ~Bytes.Copy(s.protocol, 0, s.protocolSize, dst, 0) THEN status := NoSpace END;
+  IF status = Ok THEN count := s.protocolSize END
+  RETURN status
+END Protocol;
+
+(** The cipher suite, by its number in TLS, or 0 before Handshake has said Ok. It
+    is still there after a failure, until Close. *)
+PROCEDURE Suite*(VAR s: Session): INTEGER;
+VAR suite: INTEGER;
+BEGIN
+  IF s.state = Connected THEN suite := s.suite ELSE suite := 0 END
+  RETURN suite
+END Suite;
+
+(** The alert that ended the session, sent or received, by its number in TLS, or
+    -1. *)
+PROCEDURE Alert*(VAR s: Session): INTEGER;
+BEGIN RETURN s.alert END Alert;
+
+(** Fills out with keying material that only the two ends can know (RFC 8446
+    7.5), the same at both for the same label, context and length. RFC 9266 is
+    label "EXPORTER-Channel-Binding", no context and 32 bytes. It is a secret of
+    yours to wipe. NotReady: before Handshake has said Ok. InvalidArgument: a
+    label not of 1 to 249 bytes, or out empty or longer than 255 digests. They,
+    and the failure, leave out alone. *)
+PROCEDURE Export*(VAR s: Session; label, context: ARRAY OF BYTE; VAR out: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Asked(s, s.state = Connected);
+  IF status # Ok THEN
+  (* LIMITS.md#labels *)
+  ELSIF (LEN(label) = 0) OR (LEN(label) > K.MaxLabel) OR (LEN(out) = 0) OR (LEN(out) > 255 * K.HashSize(s.suite)) THEN
+    status := InvalidArgument
+  ELSE K.Export(s.exporter, label, context, out)
+  END
+  RETURN status
+END Export;
+
+END TLS.

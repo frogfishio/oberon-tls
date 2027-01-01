@@ -1,0 +1,266 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+
+(** The key schedule of TLS 1.3 (RFC 8446 section 7) over Crypto.Hkdf, and the
+    hash of the handshake that goes into it.
+
+    A Transcript hashes the messages as they are sent and received. Keys turns
+    the shared secret into the secrets of both directions, in the order the
+    protocol has them: Start, Agree, Finish. A Traffic secret gives the key of
+    one direction, the check of a Finished message, and the next secret after a
+    key update. An Exporter gives keying material to the application.
+
+    Every secret stays inside its record until Wipe, or until the step that
+    replaces it. Copying such a record copies the secret in it. Nothing here
+    branches on a secret, uses one as an index, or allocates. A step out of
+    order, and an array of a length that the protocol does not have, are
+    mistakes in the program and trap.
+
+    Aliasing: an output must not share a byte with an input. *)
+MODULE TLS.Schedule;
+IMPORT SYSTEM, Binary, Buf, Hash := Crypto.Hash, Hkdf := Crypto.Hkdf, Hmac := Crypto.Hmac,
+  Aead := Crypto.Aead;
+
+CONST
+  (** The cipher suites, by their numbers in TLS (RFC 8446 B.4). *)
+  Aes128GcmSha256* = 1301H; Aes256GcmSha384* = 1302H; ChaCha20Poly1305Sha256* = 1303H;
+  (** The longest digest and secret of a suite. LIMITS.md#suites *)
+  MaxHash* = 48;
+  (** The longest label and context of ExpandLabel. LIMITS.md#labels *)
+  MaxLabel* = 249; MaxContext* = 255;
+
+TYPE
+  (** The hash of a handshake. Until the server has chosen a suite, both
+      hashes that a suite can have are kept. *)
+  Transcript* = RECORD
+    short, long: Hash.State;      (* SHA-256 and SHA-384 *)
+    suite: INTEGER                (* 0 until Choose *)
+  END;
+
+  (** A secret and the suite it belongs to. *)
+  Secret* = RECORD
+    suite, stage: INTEGER;
+    prk: Hkdf.Prk
+  END;
+  (** The secrets of a handshake in progress. *)
+  Keys* = RECORD (Secret) END;
+  (** What one direction is protected with. *)
+  Traffic* = RECORD (Secret) END;
+  (** What records are protected with. Handing key to a record layer wipes it. *)
+  RecordKeys* = RECORD
+    key*: Aead.Key;
+    iv*: ARRAY 12 OF BYTE                 (* LIMITS.md#nonce *)
+  END;
+  (** What Export draws on. *)
+  Exporter* = RECORD (Secret) END;
+
+(** Whether suite is one of the three. *)
+PROCEDURE Supported*(suite: INTEGER): BOOLEAN;
+BEGIN RETURN (suite >= Aes128GcmSha256) & (suite <= ChaCha20Poly1305Sha256) END Supported;
+
+PROCEDURE Algorithm(suite: INTEGER): INTEGER;
+VAR alg: INTEGER;
+BEGIN
+  CASE suite OF
+    Aes128GcmSha256, ChaCha20Poly1305Sha256: alg := Hash.Sha256
+  | Aes256GcmSha384: alg := Hash.Sha384
+  END
+  RETURN alg
+END Algorithm;
+
+(** The digest length of a suite, which is also that of its secrets: 32 or 48. *)
+PROCEDURE HashSize*(suite: INTEGER): INTEGER;
+BEGIN RETURN Hash.Size(Algorithm(suite)) END HashSize;
+
+(* --- the transcript ------------------------------------------------------- *)
+
+(** Makes t the hash of no messages. *)
+PROCEDURE Begin*(VAR t: Transcript);
+BEGIN
+  Hash.Start(t.short, Hash.Sha256); Hash.Start(t.long, Hash.Sha384); t.suite := 0
+END Begin;
+
+(** Adds a message, with its header of four bytes, or the next part of one. *)
+PROCEDURE Add*(VAR t: Transcript; message: ARRAY OF BYTE);
+BEGIN
+  IF (t.suite = 0) OR (Algorithm(t.suite) = Hash.Sha256) THEN Hash.Update(t.short, message) END;
+  IF (t.suite = 0) OR (Algorithm(t.suite) = Hash.Sha384) THEN Hash.Update(t.long, message) END
+END Add;
+
+(** Settles which hash it is. Once, or again with the same suite. *)
+PROCEDURE Choose*(VAR t: Transcript; suite: INTEGER);
+BEGIN
+  ASSERT(Supported(suite) & ((t.suite = 0) OR (t.suite = suite)));
+  t.suite := suite;
+  IF Algorithm(suite) = Hash.Sha256 THEN Hash.Wipe(t.long) ELSE Hash.Wipe(t.short) END
+END Choose;
+
+(** Writes the hash of the messages so far, HashSize bytes. t goes on. *)
+PROCEDURE Digest*(VAR t: Transcript; VAR digest: ARRAY OF BYTE);
+VAR fork: Hash.State;
+BEGIN
+  ASSERT(t.suite # 0);
+  IF Algorithm(t.suite) = Hash.Sha256 THEN fork := t.short ELSE fork := t.long END;
+  Hash.Finish(fork, digest)
+END Digest;
+
+(** Puts the message_hash of RFC 8446 4.4.1 in place of the messages so far,
+    which are the first ClientHello: what a HelloRetryRequest asks for. *)
+PROCEDURE Retry*(VAR t: Transcript);
+VAR digest: ARRAY MaxHash OF BYTE; head: ARRAY 4 OF BYTE; n: INTEGER;      (* LIMITS.md#wire *)
+BEGIN
+  n := HashSize(t.suite); Digest(t, WINDOW(digest, 0, n));
+  IF Algorithm(t.suite) = Hash.Sha256 THEN Hash.Start(t.short, Hash.Sha256) ELSE Hash.Start(t.long, Hash.Sha384) END;
+  head[0] := 254; head[3] := n;
+  Add(t, head); Add(t, WINDOW(digest, 0, n))
+END Retry;
+
+(** Clears t. *)
+PROCEDURE Forget*(VAR t: Transcript);
+BEGIN Hash.Wipe(t.short); Hash.Wipe(t.long); t.suite := 0 END Forget;
+
+(* --- secrets --------------------------------------------------------------- *)
+
+(** Overwrites a secret of any kind with zeros. Using it afterwards traps. *)
+PROCEDURE Wipe*(VAR s: Secret);
+BEGIN Hkdf.Wipe(s.prk); s.suite := 0; s.stage := 0 END Wipe;
+
+(** HKDF-Expand-Label of RFC 8446 7.1 into all of out. "tls13 " is put before
+    label. Traps unless label has 1 to MaxLabel bytes, context at most
+    MaxContext, and out at most 255 digests. prk stays as it is. *)
+PROCEDURE ExpandLabel*(VAR prk: Hkdf.Prk; label, context: ARRAY OF BYTE; VAR out: ARRAY OF BYTE);
+VAR info: ARRAY 2 + 1 + 6 + MaxLabel + 1 + MaxContext OF BYTE; n: INTEGER; ok: BOOLEAN;
+BEGIN
+  ASSERT((LEN(label) > 0) & (LEN(label) <= MaxLabel) & (LEN(context) <= MaxContext)); n := 0;
+  ok := Binary.WriteU16BE(info, n, LEN(out))
+    & Binary.WriteU8(info, n, 6 + LEN(label)) & Buf.Append(info, n, "tls13 "::bytes) & Buf.Append(info, n, label)
+    & Binary.WriteU8(info, n, LEN(context)) & Buf.Append(info, n, context);
+  ASSERT(ok);
+  Hkdf.Expand(prk, WINDOW(info, 0, n), out)
+END ExpandLabel;
+
+(* A secret derived from another, both of suite. *)
+PROCEDURE Derive(VAR from: Hkdf.Prk; suite: INTEGER; label, context: ARRAY OF BYTE; VAR to: Secret);
+VAR bytes: ARRAY MaxHash OF BYTE; n: INTEGER;
+BEGIN
+  n := HashSize(suite);
+  ExpandLabel(from, label, context, WINDOW(bytes, 0, n));
+  Hkdf.FromKey(to.prk, Algorithm(suite), WINDOW(bytes, 0, n)); to.suite := suite;
+  SYSTEM.WIPE(bytes)
+END Derive;
+
+(* The step from one stage to the next: Extract with a salt derived from the
+   stage before. *)
+PROCEDURE Advance(VAR k: Keys; material: ARRAY OF BYTE);
+VAR empty, salt: ARRAY MaxHash OF BYTE; n: INTEGER;
+BEGIN
+  n := HashSize(k.suite);
+  Hash.Digest(Algorithm(k.suite), ""::bytes, WINDOW(empty, 0, n));
+  ExpandLabel(k.prk, "derived"::bytes, WINDOW(empty, 0, n), WINDOW(salt, 0, n));
+  Hkdf.Extract(k.prk, Algorithm(k.suite), WINDOW(salt, 0, n), material);
+  SYSTEM.WIPE(salt); INC(k.stage)
+END Advance;
+
+(** Starts the schedule for a suite, without a pre-shared key. *)
+PROCEDURE Start*(VAR k: Keys; suite: INTEGER);
+VAR zeros: ARRAY MaxHash OF BYTE;
+BEGIN
+  ASSERT(Supported(suite)); k.suite := suite; k.stage := 1;
+  Hkdf.Extract(k.prk, Algorithm(suite), ""::bytes, WINDOW(zeros, 0, HashSize(suite)))
+END Start;
+
+(** Takes in the shared secret of the key exchange, and gives the secrets that
+    protect the handshake. digest is the transcript's through ServerHello. The
+    caller wipes its own copy of shared. *)
+PROCEDURE Agree*(VAR k: Keys; shared, digest: ARRAY OF BYTE; VAR client, server: Traffic);
+VAR zeros: ARRAY MaxHash OF BYTE; n: INTEGER;
+BEGIN
+  ASSERT(k.stage = 1); n := HashSize(k.suite); ASSERT(LEN(digest) = n);
+  Advance(k, shared);
+  Derive(k.prk, k.suite, "c hs traffic"::bytes, digest, client);
+  Derive(k.prk, k.suite, "s hs traffic"::bytes, digest, server);
+  Advance(k, WINDOW(zeros, 0, n))
+END Agree;
+
+(** Gives the secrets that protect application data, and the exporter's, and
+    wipes k. digest is the transcript's through the server's Finished. *)
+PROCEDURE Finish*(VAR k: Keys; digest: ARRAY OF BYTE; VAR client, server: Traffic; VAR exporter: Exporter);
+BEGIN
+  ASSERT((k.stage = 3) & (LEN(digest) = HashSize(k.suite)));
+  Derive(k.prk, k.suite, "c ap traffic"::bytes, digest, client);
+  Derive(k.prk, k.suite, "s ap traffic"::bytes, digest, server);
+  Derive(k.prk, k.suite, "exp master"::bytes, digest, exporter);
+  Wipe(k)
+END Finish;
+
+(** Makes t from a traffic secret known by other means, such as the key log of
+    a program under test. secret is HashSize bytes. *)
+PROCEDURE Load*(VAR t: Traffic; suite: INTEGER; secret: ARRAY OF BYTE);
+BEGIN
+  ASSERT(Supported(suite) & (LEN(secret) = HashSize(suite)));
+  Hkdf.FromKey(t.prk, Algorithm(suite), secret); t.suite := suite
+END Load;
+
+(** The key and iv that records are protected with (RFC 8446 7.3). *)
+PROCEDURE RecordKey*(VAR t: Traffic; VAR keys: RecordKeys);
+VAR bytes: ARRAY 32 OF BYTE; alg, n: INTEGER;   (* LIMITS.md#suites *)
+BEGIN
+  CASE t.suite OF
+    Aes128GcmSha256: alg := Aead.Aes128Gcm
+  | Aes256GcmSha384: alg := Aead.Aes256Gcm
+  | ChaCha20Poly1305Sha256: alg := Aead.ChaCha20Poly1305
+  END;
+  n := Aead.KeySize(alg);
+  ExpandLabel(t.prk, "key"::bytes, ""::bytes, WINDOW(bytes, 0, n));
+  ExpandLabel(t.prk, "iv"::bytes, ""::bytes, keys.iv);
+  Aead.SetKey(keys.key, alg, WINDOW(bytes, 0, n)); SYSTEM.WIPE(bytes)
+END RecordKey;
+
+(** Replaces t by the secret after it, for a key update (RFC 8446 7.2). *)
+PROCEDURE Update*(VAR t: Traffic);
+VAR next: Traffic;
+BEGIN
+  Derive(t.prk, t.suite, "traffic upd"::bytes, ""::bytes, next); t.prk := next.prk; Wipe(next)
+END Update;
+
+PROCEDURE FinishedKey(VAR t: Traffic; VAR m: Hmac.Mac);
+VAR key: ARRAY MaxHash OF BYTE; n: INTEGER;
+BEGIN
+  n := HashSize(t.suite);
+  ExpandLabel(t.prk, "finished"::bytes, ""::bytes, WINDOW(key, 0, n));
+  Hmac.Start(m, Algorithm(t.suite), WINDOW(key, 0, n)); SYSTEM.WIPE(key)
+END FinishedKey;
+
+(** The verify_data of a Finished message, HashSize bytes, from the secret of
+    the side that sends it and the transcript's digest before it. *)
+PROCEDURE Finished*(VAR t: Traffic; digest: ARRAY OF BYTE; VAR out: ARRAY OF BYTE);
+VAR m: Hmac.Mac;
+BEGIN
+  FinishedKey(t, m); Hmac.Update(m, digest); Hmac.Finish(m, out)
+END Finished;
+
+(** Whether received is that verify_data. It takes the same time wherever they
+    differ. Another length than HashSize is not. *)
+PROCEDURE CheckFinished*(VAR t: Traffic; digest, received: ARRAY OF BYTE): BOOLEAN;
+VAR m: Hmac.Mac; ok: BOOLEAN;
+BEGIN
+  ok := LEN(received) = HashSize(t.suite);
+  IF ok THEN FinishedKey(t, m); Hmac.Update(m, digest); ok := Hmac.FinishVerify(m, received) END
+  RETURN ok
+END CheckFinished;
+
+(** Fills out with keying material for label and context (RFC 8446 7.5). No
+    context and an empty one are the same. Limits as in ExpandLabel, except
+    that a context may have any length. *)
+PROCEDURE Export*(VAR e: Exporter; label, context: ARRAY OF BYTE; VAR out: ARRAY OF BYTE);
+VAR own: Exporter; digest: ARRAY MaxHash OF BYTE; n: INTEGER;
+BEGIN
+  n := HashSize(e.suite);
+  Hash.Digest(Algorithm(e.suite), ""::bytes, WINDOW(digest, 0, n));
+  Derive(e.prk, e.suite, label, WINDOW(digest, 0, n), own);
+  Hash.Digest(Algorithm(e.suite), context, WINDOW(digest, 0, n));
+  ExpandLabel(own.prk, "exporter"::bytes, WINDOW(digest, 0, n), out);
+  Wipe(own)
+END Export;
+
+END TLS.Schedule.

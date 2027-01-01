@@ -1,0 +1,10 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+
+MODULE Main;
+IMPORT Check, Replay, Hostile, Laws;
+
+PROCEDURE main(): INTEGER;
+BEGIN Replay.Run; Hostile.Run; Laws.Run; ASSERT(Check.Report()) RETURN 0 END main;
+
+END Main.

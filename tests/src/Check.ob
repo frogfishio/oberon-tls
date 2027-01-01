@@ -1,0 +1,99 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+
+(* What every test shares: bytes from hexadecimal, comparison, and a count of
+   failures, each printed with the name of its case. *)
+MODULE Check;
+IMPORT Bytes, H := Host.Console, F := Text.Format;
+
+CONST
+  (* Longer than any text the tests hold in hexadecimal. *)
+  Room* = 4096;
+
+TYPE
+  (* Bytes of a length known when the test runs. *)
+  Data* = RECORD bytes*: ARRAY Room OF BYTE; used*: INTEGER END;
+
+VAR
+  failures*, passed*: INTEGER;
+
+PROCEDURE Print*(text: ARRAY OF BYTE);
+VAR sent, n: INTEGER;
+BEGIN
+  sent := 0;
+  WHILE sent < LEN(text) DO
+    ASSERT(H.WriteSome(1, text, sent, LEN(text) - sent, n) = 0); INC(sent, n)
+  END
+END Print;
+
+PROCEDURE PrintInt*(value: INTEGER);
+VAR digits: ARRAY 24 OF BYTE; n: INTEGER;
+BEGIN
+  n := F.IntegerBaseBytes(digits, value, 10); Print(WINDOW(digits, 0, n))
+END PrintInt;
+
+(* Records a check: a pass, or a failure of what, in the case called name. *)
+PROCEDURE That*(ok: BOOLEAN; name, what: ARRAY OF BYTE);
+BEGIN
+  IF ok THEN INC(passed)
+  ELSE INC(failures); Print("FAIL "::bytes); Print(name); Print(": "::bytes); Print(what); Print("\n"::bytes)
+  END
+END That;
+
+(* The same for a number that has to be another. *)
+PROCEDURE Same*(got, wanted: INTEGER; name, what: ARRAY OF BYTE);
+BEGIN
+  IF got = wanted THEN INC(passed)
+  ELSE
+    INC(failures); Print("FAIL "::bytes); Print(name); Print(": "::bytes); Print(what);
+    Print(" is "::bytes); PrintInt(got); Print(", not "::bytes); PrintInt(wanted); Print("\n"::bytes)
+  END
+END Same;
+
+PROCEDURE Digit(b: INTEGER): INTEGER;
+VAR d: INTEGER;
+BEGIN
+  IF b >= ORD("a") THEN d := b - ORD("a") + 10 ELSE d := b - ORD("0") END;
+  ASSERT((d >= 0) & (d < 16))
+  RETURN d
+END Digit;
+
+(* The bytes that lowercase hexadecimal stands for. *)
+PROCEDURE Decode*(hex: ARRAY OF BYTE; VAR d: Data);
+VAR i: INTEGER;
+BEGIN
+  ASSERT(~ODD(LEN(hex)) & (LEN(hex) DIV 2 <= Room)); d.used := LEN(hex) DIV 2;
+  FOR i := 0 TO d.used - 1 DO d.bytes[i] := Digit(hex[2 * i]) * 16 + Digit(hex[2 * i + 1]) END
+END Decode;
+
+(* Whether a and the bytes of d are the same. *)
+PROCEDURE Equal*(a: ARRAY OF BYTE; d: Data): BOOLEAN;
+BEGIN RETURN Bytes.Equal(a, WINDOW(d.bytes, 0, d.used)) END Equal;
+
+(* The tests' filler: 3, 10, 17, ... modulo 253. *)
+PROCEDURE Fill*(VAR a: ARRAY OF BYTE);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(a) - 1 DO a[i] := (i * 7 + 3) MOD 253 END END Fill;
+
+(* An array filled with one value, and whether it still is. *)
+PROCEDURE Guard*(VAR a: ARRAY OF BYTE);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(a) - 1 DO a[i] := 0A5H END END Guard;
+
+PROCEDURE Guarded*(a: ARRAY OF BYTE): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  i := 0; WHILE (i < LEN(a)) & (a[i] = 0A5H) DO INC(i) END
+  RETURN i = LEN(a)
+END Guarded;
+
+(* Prints how many checks passed, or failed; whether none failed. *)
+PROCEDURE Report*(): BOOLEAN;
+BEGIN
+  IF failures = 0 THEN PrintInt(passed); Print(" checks passed\n"::bytes)
+  ELSE PrintInt(failures); Print(" checks failed\n"::bytes)
+  END
+  RETURN failures = 0
+END Report;
+
+END Check.

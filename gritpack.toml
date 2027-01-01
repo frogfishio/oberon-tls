@@ -1,0 +1,15 @@
+[package]
+name = "@oberon/tls"
+version = "0.1.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "The protocol of a TLS 1.3 client (RFC 8446), without sockets or a heap: records, key schedule, messages and handshake. The key exchange and the check of the peer come from outside."
+keywords = ["oberon", "oberon-07z", "tls", "tls13", "rfc8446", "handshake", "record-layer", "sans-io"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "LIMITS.md", "LICENSE", "THIRD-PARTY-NOTICES"]
+
+[dependencies]
+"@oberon/crypto" = "=0.1.0"
+"@oberon/stdlib" = "=1.0.0"

@@ -1,0 +1,87 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+
+(* Every layer in a program without a heap: a whole connection to the server
+   that the other tests use, with a retry, data, a key update and an exporter,
+   and the policy of TLS.Pinned. Such a program cannot print, so a failed
+   ASSERT is the only message. *)
+MODULE Main;
+IMPORT TLS, Pinned := TLS.Pinned, S := TLS.Status, M := TLS.Messages, R := TLS.Records, K := TLS.Schedule, Bytes;
+
+VAR
+  s: Pinned.Session; server: K.Traffic; next, unused: K.Traffic; exporter: K.Exporter; keys: K.Keys; transcript: K.Transcript;
+  w: R.Writer; reader: R.Reader;
+  rk: K.RecordKeys;
+  work, wire, out: ARRAY 4000 OF BYTE; count, sent: INTEGER;
+
+PROCEDURE Shake(): INTEGER;
+VAR status, n: INTEGER; again: BOOLEAN; at: INTEGER;
+BEGIN
+  at := 0;
+  REPEAT
+    status := TLS.Handshake(s, work); again := status = TLS.WantWrite;
+    IF again THEN TLS.Drain(s, WINDOW(out, sent, LEN(out) - sent), n); sent := sent + n
+    ELSIF (status = TLS.WantRead) & (at < count) THEN
+      ASSERT(TLS.Supply(s, WINDOW(wire, at, count - at), n) = TLS.Ok); at := at + n; again := TRUE
+    END
+  UNTIL ~again;
+  count := 0
+  RETURN status
+END Shake;
+
+PROCEDURE Say(message: ARRAY OF BYTE);
+BEGIN K.Add(transcript, message); ASSERT(R.Write(w, R.Handshake, message, 0, FALSE, wire, count) = TLS.Ok) END Say;
+
+PROCEDURE Protect(VAR t: K.Traffic);
+VAR k: K.RecordKeys;
+BEGIN K.RecordKey(t, k); R.ProtectWriter(w, k.key, k.iv) END Protect;
+
+(* A ServerHello or a HelloRetryRequest for secp256r1. *)
+PROCEDURE Hello(retry: BOOLEAN);
+VAR m: ARRAY 60 OF BYTE; i: INTEGER; random: ARRAY 32 OF BYTE;
+BEGIN
+  m[0] := 2; m[3] := 55; m[4] := 3; m[5] := 3; m[39] := 13H; m[40] := 1;
+  FOR i := 0 TO 31 DO random[i] := i END;
+  IF retry THEN
+    random[0] := 0CFH; random[1] := 21H; random[2] := 0ADH; random[3] := 74H; random[4] := 0E5H; random[5] := 9AH; random[6] := 61H; random[7] := 11H;
+    random[8] := 0BEH; random[9] := 1DH; random[10] := 8CH; random[11] := 2; random[12] := 1EH; random[13] := 65H; random[14] := 0B8H; random[15] := 91H;
+    random[16] := 0C2H; random[17] := 0A2H; random[18] := 11H; random[19] := 16H; random[20] := 7AH; random[21] := 0BBH; random[22] := 8CH; random[23] := 5EH;
+    random[24] := 7; random[25] := 9EH; random[26] := 9; random[27] := 0E2H; random[28] := 0C8H; random[29] := 0A8H; random[30] := 33H; random[31] := 9CH
+  END;
+  ASSERT(Bytes.Copy(random, 0, 32, m, 6));
+  m[43] := 12; ASSERT(Bytes.Copy("\0\u{2b}\0\u{2}\u{3}\u{4}\0\u{33}\0\u{2}\0\u{17}"::bytes, 0, 12, m, 44)); m[3] := 52;
+  IF retry THEN Say(WINDOW(m, 0, 56))
+  ELSE m[3] := 55; m[43] := 15; m[53] := 5; ASSERT(Bytes.Copy("\0\u{17}\0\u{1}\u{7}"::bytes, 0, 5, m, 54)); Say(WINDOW(m, 0, 59))
+  END
+END Hello;
+
+PROCEDURE main(): INTEGER;
+VAR suites, schemes: ARRAY 1 OF INTEGER; groups: ARRAY 2 OF INTEGER; n, i, size, type: INTEGER; share: Bytes.Range; peer: TLS.Peer;
+    digest, secret, verify, a, b: ARRAY 32 OF BYTE; protocols: ARRAY 8 OF BYTE; key: ARRAY 44 OF BYTE; record: ARRAY 64 OF BYTE;
+BEGIN
+  suites[0] := K.Aes128GcmSha256; groups[0] := M.X25519; groups[1] := M.Secp256r1; schemes[0] := M.Ed25519; secret[3] := 1;
+  ASSERT(Pinned.OpenEd25519(s, digest, "x"::bytes) = TLS.Unavailable); ASSERT(S.Failed(TLS.Unavailable) & (S.AlertFor(TLS.Unavailable) = 80));
+  n := 0; ASSERT(M.AddProtocol(protocols, n, "x"::bytes) = TLS.Ok); size := 0;
+  ASSERT(M.WriteClientHello(secret, ""::bytes, suites, groups, schemes, secret, "a.example"::bytes, WINDOW(protocols, 0, n), FALSE, work, size) = TLS.Ok);
+  ASSERT(TLS.Start(s, work, size) = TLS.Ok); ASSERT(Shake() = TLS.WantRead); ASSERT(sent = R.Header + size);
+  K.Begin(transcript); K.Add(transcript, WINDOW(work, 0, size)); K.Choose(transcript, suites[0]); K.Retry(transcript); R.ResetWriter(w);
+  Hello(TRUE); sent := 0; ASSERT((Shake() = TLS.NeedShare) & (TLS.Share(s, i, share) = TLS.Ok) & (i = M.Secp256r1));
+  ASSERT((TLS.Retry(s, work, secret) = TLS.Ok) & (Shake() = TLS.WantRead)); K.Add(transcript, WINDOW(out, R.Header, sent - R.Header));
+  Hello(FALSE); ASSERT((Shake() = TLS.NeedSecret) & (TLS.Agree(s, secret) = TLS.Ok));
+  K.Digest(transcript, digest); K.Start(keys, suites[0]); K.Agree(keys, secret, digest, unused, server); Protect(server);
+  Say("\u{8}\0\0\u{a}\0\u{8}\0\u{10}\0\u{4}\0\u{2}\u{1}x"::bytes); Say("\u{b}\0\0\u{a}\0\0\0\u{6}\0\0\u{1}c\0\0"::bytes); Say("\u{f}\0\0\u{5}\u{8}\u{7}\0\u{1}s"::bytes);
+  ASSERT((Shake() = TLS.NeedPeer) & (TLS.GetPeer(s, peer) = TLS.Ok) & (peer.signature.count = 1)); n := 0; ASSERT((TLS.SignedContent(s, wire, n) = TLS.Ok) & (n = 130));
+  ASSERT(TLS.AcceptPeer(s) = TLS.Ok); K.Digest(transcript, digest); K.Finished(server, digest, verify); n := 0;
+  ASSERT(M.WriteFinished(verify, record, n) = TLS.Ok); Say(WINDOW(record, 0, n)); K.Digest(transcript, digest);
+  K.Finish(keys, digest, unused, next, exporter); Protect(next); ASSERT(Shake() = TLS.Ok);
+  ASSERT(TLS.Export(s, "label"::bytes, ""::bytes, a) = TLS.Ok); K.Export(exporter, "label"::bytes, ""::bytes, b); ASSERT(Bytes.Equal(a, b));
+  ASSERT(R.Write(w, R.ApplicationData, "hello"::bytes, 3, FALSE, wire, count) = TLS.Ok); ASSERT((TLS.Supply(s, WINDOW(wire, 0, count), n) = TLS.Ok) & (n = count));
+  ASSERT((TLS.ReadSome(s, a, n) = TLS.Ok) & (n = 5)); ASSERT((TLS.WriteSome(s, "hello"::bytes, n) = TLS.Ok) & (n = 5));
+  TLS.Drain(s, out, sent); K.RecordKey(unused, rk); R.ResetReader(reader); R.ProtectReader(reader, rk.key, rk.iv);
+  ASSERT((R.Read(reader, WINDOW(out, 0, sent), wire, type, n) = TLS.Ok) & (n = 5) & (type = R.ApplicationData));
+  ASSERT((TLS.UpdateKeys(s) = TLS.Ok) & (TLS.Pending(s) > 0)); TLS.Drain(s, out, sent); ASSERT(TLS.BeginShutdown(s) = TLS.Ok); TLS.Close(s);
+  ASSERT(Pinned.CheckKey(key, a) = TLS.WrongKeyType)
+  RETURN 0
+END main;
+
+END Main.

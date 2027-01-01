@@ -1,0 +1,293 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+
+(* The other end of a connection, for what no recording has: a server that can
+   say anything, in any order. It protects its records with TLS.Schedule and
+   TLS.Records, which Known holds against published values, so a fault of the
+   session shows here and one of those two shows there. It has no key exchange
+   either: both ends get the same made-up secret. *)
+MODULE Peer;
+IMPORT TLS, Bytes, Buf, R := TLS.Records, K := TLS.Schedule, M := TLS.Messages, Check;
+
+CONST
+  Room* = 60000;
+
+TYPE
+  Server* = RECORD
+    suite*: INTEGER;
+    transcript*: K.Transcript;
+    keys: K.Keys; client*, server*, nextClient, nextServer: K.Traffic; exporter*: K.Exporter;
+    writer*: R.Writer; reader*: R.Reader;
+    wire*: ARRAY Room OF BYTE; count*: INTEGER       (* what it has sent and the client not yet had *)
+  END;
+
+  (* Both ends, and what goes between them. *)
+  World* = POINTER TO RECORD
+    s*: TLS.Session;                         (* the client *)
+    p*: Server;
+    work*: ARRAY 40000 OF BYTE;              (* the client's *)
+    size*: INTEGER;                          (* how much of work the client may use *)
+    hello*: INTEGER;                         (* the length of its first message *)
+    sent*: ARRAY Room OF BYTE; sentCount*: INTEGER;    (* what it has sent *)
+    heard*: INTEGER;                         (* how much of sent the server has read *)
+    plain*: ARRAY R.MostSize OF BYTE;        (* what it read last *)
+    share*, shared*: ARRAY 32 OF BYTE
+  END;
+
+VAR
+  w*: World;
+
+(* --- the client ----------------------------------------------------------- *)
+
+(* Starts the client, for all three suites, with suite first. *)
+PROCEDURE Open*(suite: INTEGER; compatible: BOOLEAN);
+VAR suites, groups, schemes: ARRAY 3 OF INTEGER; random: ARRAY 32 OF BYTE; protocols: ARRAY 40 OF BYTE; n, i, k: INTEGER; session: ARRAY 32 OF BYTE;
+BEGIN
+  suites[0] := suite; k := 1;
+  FOR i := K.Aes128GcmSha256 TO K.ChaCha20Poly1305Sha256 DO IF i # suite THEN suites[k] := i; INC(k) END END;
+  groups[0] := M.X25519; groups[1] := M.Secp256r1; groups[2] := M.Secp384r1;
+  schemes[0] := M.Ed25519; schemes[1] := M.EcdsaSecp256r1Sha256; schemes[2] := M.RsaPssRsaeSha256;
+  Check.Fill(random); Check.Fill(w.share); Check.Fill(session); w.share[0] := 99; w.shared := w.share; w.shared[1] := 7;
+  n := 0; ASSERT((M.AddProtocol(protocols, n, "one"::bytes) = TLS.Ok) & (M.AddProtocol(protocols, n, "two/2"::bytes) = TLS.Ok));
+  w.hello := 0; k := 0; IF compatible THEN k := 32 END;
+  ASSERT(M.WriteClientHello(random, WINDOW(session, 0, k), suites, groups, schemes, w.share, "a.example"::bytes,
+    WINDOW(protocols, 0, n), TRUE, w.work, w.hello) = TLS.Ok);
+  ASSERT(TLS.Start(w.s, w.work, w.hello) = TLS.Ok);
+  w.size := LEN(w.work); w.sentCount := 0; w.heard := 0; w.p.count := 0; w.p.suite := suite;
+  K.Begin(w.p.transcript); K.Add(w.p.transcript, WINDOW(w.work, 0, w.hello));
+  R.ResetWriter(w.p.writer); R.ResetReader(w.p.reader)
+END Open;
+
+(* Moves what the client has to say into sent. *)
+PROCEDURE Collect*;
+VAR n: INTEGER;
+BEGIN
+  WHILE TLS.Pending(w.s) > 0 DO TLS.Drain(w.s, WINDOW(w.sent, w.sentCount, LEN(w.sent) - w.sentCount), n); w.sentCount := w.sentCount + n END
+END Collect;
+
+(* The client's handshake, given what waits in the wire step bytes at a time,
+   until it wants something but bytes or room, or there are no more. *)
+PROCEDURE Shake*(step: INTEGER): INTEGER;
+VAR status, at, n, used: INTEGER; done: BOOLEAN;
+BEGIN
+  at := 0; done := FALSE;
+  WHILE ~done DO
+    status := TLS.Handshake(w.s, WINDOW(w.work, 0, w.size)); Collect;
+    IF status = TLS.WantRead THEN
+      IF at = w.p.count THEN done := TRUE
+      ELSE
+        n := w.p.count - at; IF n > step THEN n := step END;
+        status := TLS.Supply(w.s, WINDOW(w.p.wire, at, n), used); at := at + used; Collect;
+        done := status # TLS.Ok
+      END
+    ELSIF status # TLS.WantWrite THEN done := TRUE
+    END
+  END;
+  ASSERT(Bytes.Move(w.p.wire, at, w.p.count - at, 0)); w.p.count := w.p.count - at
+  RETURN status
+END Shake;
+
+(* Reads all the client can get from the wire into into: how it ended. *)
+PROCEDURE Hear*(step: INTEGER; VAR into: ARRAY OF BYTE; VAR count: INTEGER): INTEGER;
+VAR status, at, n, used: INTEGER; done: BOOLEAN;
+BEGIN
+  at := 0; done := FALSE; count := 0;
+  WHILE ~done DO
+    status := TLS.ReadSome(w.s, WINDOW(into, count, LEN(into) - count), n); count := count + n;
+    IF status = TLS.WantRead THEN
+      IF at = w.p.count THEN done := TRUE
+      ELSE
+        n := w.p.count - at; IF n > step THEN n := step END;
+        status := TLS.Supply(w.s, WINDOW(w.p.wire, at, n), used); at := at + used;
+        done := status # TLS.Ok
+      END
+    ELSE done := status # TLS.Ok
+    END
+  END;
+  Collect; w.p.count := 0
+  RETURN status
+END Hear;
+
+(* --- the server ------------------------------------------------------------- *)
+
+(* A record with any content, under whatever key there is. *)
+PROCEDURE Send*(type: INTEGER; content: ARRAY OF BYTE; padding: INTEGER);
+BEGIN ASSERT(R.Write(w.p.writer, type, content, padding, FALSE, w.p.wire, w.p.count) = TLS.Ok) END Send;
+
+(* Bytes that are no record of the record layer's making. *)
+PROCEDURE Raw*(bytes: ARRAY OF BYTE);
+BEGIN ASSERT(Buf.Append(w.p.wire, w.p.count, bytes)) END Raw;
+
+(* A handshake message, whole in one record, and in the transcript. *)
+PROCEDURE Say*(message: ARRAY OF BYTE);
+BEGIN K.Add(w.p.transcript, message); Send(R.Handshake, message, 0) END Say;
+
+(* The message of a type with a body, appended to into. *)
+PROCEDURE Wrap*(type: INTEGER; body: ARRAY OF BYTE; VAR into: ARRAY OF BYTE; VAR n: INTEGER);
+VAR head: ARRAY 4 OF BYTE;
+BEGIN
+  head[0] := type; head[1] := LEN(body) DIV 65536; head[2] := LEN(body) DIV 256 MOD 256; head[3] := LEN(body) MOD 256;
+  ASSERT(Buf.Append(into, n, head) & Buf.Append(into, n, body))
+END Wrap;
+
+(* A ServerHello or, with retry, a HelloRetryRequest, whose extensions are
+   given. The session identifier is the client's. *)
+PROCEDURE MakeHello*(retry: BOOLEAN; extensions: ARRAY OF BYTE; VAR into: ARRAY OF BYTE; VAR n: INTEGER);
+VAR body: ARRAY 1000 OF BYTE; k, session: INTEGER; two: ARRAY 2 OF BYTE; d: Check.Data;
+BEGIN
+  Check.Decode("0303cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"::bytes, d);
+  IF ~retry THEN d.bytes[2] := 17 END;
+  k := 0; session := w.work[38];
+  ASSERT(Buf.Append(body, k, WINDOW(d.bytes, 0, 34)) & Buf.Append(body, k, WINDOW(w.work, 38, 1 + session)));
+  two[0] := w.p.suite DIV 256; two[1] := w.p.suite MOD 256; ASSERT(Buf.Append(body, k, two) & Buf.Append(body, k, "\0"::bytes));
+  two[0] := LEN(extensions) DIV 256; two[1] := LEN(extensions) MOD 256;
+  ASSERT(Buf.Append(body, k, two) & Buf.Append(body, k, extensions));
+  Wrap(M.ServerHello, WINDOW(body, 0, k), into, n)
+END MakeHello;
+
+(* An ordinary ServerHello, and the server's keys for the handshake. *)
+PROCEDURE Greet*;
+VAR d: Check.Data; e: ARRAY 60 OF BYTE; n: INTEGER;
+BEGIN
+  Check.Decode("002b0002030400330024001d0020"::bytes, d); n := 0;
+  ASSERT(Buf.Append(e, n, WINDOW(d.bytes, 0, d.used)) & Buf.Append(e, n, w.share));
+  d.used := 0; MakeHello(FALSE, WINDOW(e, 0, n), d.bytes, d.used);
+  Say(WINDOW(d.bytes, 0, d.used))
+END Greet;
+
+PROCEDURE Protect(VAR reader, writer: K.Traffic);
+VAR k: K.RecordKeys;
+BEGIN
+  K.RecordKey(writer, k); R.ProtectWriter(w.p.writer, k.key, k.iv);
+  K.RecordKey(reader, k); R.ProtectReader(w.p.reader, k.key, k.iv)
+END Protect;
+
+(* The server's half of what the client does in Agree. *)
+PROCEDURE Secure*;
+VAR digest: ARRAY K.MaxHash OF BYTE; n: INTEGER;
+BEGIN
+  n := K.HashSize(w.p.suite); K.Choose(w.p.transcript, w.p.suite); K.Digest(w.p.transcript, WINDOW(digest, 0, n));
+  K.Start(w.p.keys, w.p.suite); K.Agree(w.p.keys, w.shared, WINDOW(digest, 0, n), w.p.client, w.p.server); Protect(w.p.client, w.p.server)
+END Secure;
+
+(* A message of a type whose body is given in hexadecimal. *)
+PROCEDURE Tell*(type: INTEGER; hex: ARRAY OF BYTE);
+VAR body, message: Check.Data;
+BEGIN
+  Check.Decode(hex, body); message.used := 0; Wrap(type, WINDOW(body.bytes, 0, body.used), message.bytes, message.used);
+  Say(WINDOW(message.bytes, 0, message.used))
+END Tell;
+
+(* The protocol "one", and a raw key. *)
+PROCEDURE Settle*;
+BEGIN Tell(M.EncryptedExtensions, "000f001000060004036f6e650014000102"::bytes) END Settle;
+
+(* A Certificate with one entry, in as many records as it takes. *)
+PROCEDURE Certify*(key: ARRAY OF BYTE);
+VAR body: ARRAY 40000 OF BYTE; message: ARRAY 40100 OF BYTE; n, k, at: INTEGER; head: ARRAY 7 OF BYTE;
+BEGIN
+  head[2] := (LEN(key) + 5) DIV 256; head[3] := (LEN(key) + 5) MOD 256; head[5] := LEN(key) DIV 256; head[6] := LEN(key) MOD 256;
+  k := 0; n := 0; at := 0; ASSERT(Buf.Append(body, k, head) & Buf.Append(body, k, key) & Buf.Append(body, k, "\0\0"::bytes));
+  Wrap(M.Certificate, WINDOW(body, 0, k), message, n); K.Add(w.p.transcript, WINDOW(message, 0, n));
+  WHILE at < n DO
+    k := n - at; IF k > R.MaxContent THEN k := R.MaxContent END;
+    Send(R.Handshake, WINDOW(message, at, k), 0); at := at + k
+  END
+END Certify;
+
+(* A SubjectPublicKeyInfo of an Ed25519 key: 2, 9, 16, ... *)
+PROCEDURE Key*(VAR d: Check.Data);
+VAR i: INTEGER;
+BEGIN
+  Check.Decode("302a300506032b6570032100"::bytes, d);
+  FOR i := 0 TO 31 DO d.bytes[12 + i] := i * 7 + 2 END; d.used := 44
+END Key;
+
+(* A CertificateVerify whose signature is made up. *)
+PROCEDURE Sign*;
+BEGIN Tell(M.CertificateVerify, "0807000401020304"::bytes) END Sign;
+
+(* The server's Finished, then its keys for data. With wrong the last byte is
+   another. *)
+PROCEDURE MakeFinished*(wrong: BOOLEAN; VAR message: Check.Data);
+VAR digest, verify: ARRAY K.MaxHash OF BYTE; n: INTEGER;
+BEGIN
+  n := K.HashSize(w.p.suite); K.Digest(w.p.transcript, WINDOW(digest, 0, n));
+  K.Finished(w.p.server, WINDOW(digest, 0, n), WINDOW(verify, 0, n));
+  IF wrong THEN verify[n - 1] := (verify[n - 1] + 1) MOD 256 END;
+  message.used := 0; ASSERT(M.WriteFinished(WINDOW(verify, 0, n), message.bytes, message.used) = TLS.Ok)
+END MakeFinished;
+
+PROCEDURE Finish*;
+VAR m: Check.Data; digest: ARRAY K.MaxHash OF BYTE; n: INTEGER; k: K.RecordKeys;
+BEGIN
+  MakeFinished(FALSE, m); Say(WINDOW(m.bytes, 0, m.used));
+  n := K.HashSize(w.p.suite); K.Digest(w.p.transcript, WINDOW(digest, 0, n));
+  K.Finish(w.p.keys, WINDOW(digest, 0, n), w.p.nextClient, w.p.nextServer, w.p.exporter);
+  w.p.server := w.p.nextServer; K.RecordKey(w.p.server, k); R.ProtectWriter(w.p.writer, k.key, k.iv)
+END Finish;
+
+(* The server opens the next record that the client sent, into plain: Ok, or
+   what is wrong with it, or WantRead when there is none. *)
+PROCEDURE Listen*(VAR type, count: INTEGER): INTEGER;
+VAR status, n: INTEGER;
+BEGIN
+  type := 0; count := 0;
+  IF w.heard = w.sentCount THEN status := TLS.WantRead
+  ELSE
+    status := R.Need(w.p.reader, WINDOW(w.sent, w.heard, w.sentCount - w.heard), n);
+    IF status = TLS.Ok THEN
+      ASSERT(w.heard + n <= w.sentCount);
+      status := R.Read(w.p.reader, WINDOW(w.sent, w.heard, n), w.plain, type, count); w.heard := w.heard + n
+    END
+  END
+  RETURN status
+END Listen;
+
+(* The server takes the client's Finished, and from then on reads its data. *)
+PROCEDURE Settled*(): BOOLEAN;
+VAR digest: ARRAY K.MaxHash OF BYTE; n, type, count: INTEGER; ok: BOOLEAN; k: K.RecordKeys;
+BEGIN
+  n := K.HashSize(w.p.suite); K.Digest(w.p.transcript, WINDOW(digest, 0, n));
+  REPEAT UNTIL (Listen(type, count) # TLS.Ok) OR (type = R.Handshake);
+  ok := (type = R.Handshake) & (count = 4 + n) & (w.plain[0] = M.Finished)
+    & K.CheckFinished(w.p.client, WINDOW(digest, 0, n), WINDOW(w.plain, 4, n));
+  w.p.client := w.p.nextClient; K.RecordKey(w.p.client, k); R.ProtectReader(w.p.reader, k.key, k.iv)
+  RETURN ok
+END Settled;
+
+(* New keys for what the server sends, or for what it reads. *)
+PROCEDURE Renew*(VAR t: K.Traffic; sending: BOOLEAN);
+VAR k: K.RecordKeys;
+BEGIN
+  K.Update(t); K.RecordKey(t, k);
+  IF sending THEN R.ProtectWriter(w.p.writer, k.key, k.iv) ELSE R.ProtectReader(w.p.reader, k.key, k.iv) END
+END Renew;
+
+(* --- both -------------------------------------------------------------------- *)
+
+(* As far as the client's question for the shared secret, and its answer. *)
+PROCEDURE Begin*(suite: INTEGER; compatible: BOOLEAN);
+BEGIN
+  Open(suite, compatible); ASSERT(Shake(Room) = TLS.WantRead); w.heard := w.sentCount;
+  Greet; ASSERT(Shake(Room) = TLS.NeedSecret); ASSERT(TLS.Agree(w.s, w.shared) = TLS.Ok);
+  Secure
+END Begin;
+
+(* As far as the question for the peer. *)
+PROCEDURE Meet*(suite: INTEGER);
+VAR d: Check.Data;
+BEGIN
+  Begin(suite, FALSE); Settle; Key(d); Certify(WINDOW(d.bytes, 0, d.used)); Sign;
+  ASSERT(Shake(Room) = TLS.NeedPeer)
+END Meet;
+
+(* A whole connection, ready for data. *)
+PROCEDURE Connect*(suite: INTEGER);
+BEGIN
+  Meet(suite); ASSERT(TLS.AcceptPeer(w.s) = TLS.Ok); Finish;
+  ASSERT(Shake(Room) = TLS.Ok); ASSERT(Settled())
+END Connect;
+
+BEGIN NEW(w)
+END Peer.

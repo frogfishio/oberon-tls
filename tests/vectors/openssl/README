@@ -1,0 +1,19 @@
+Four TLS 1.3 connections to the server of OpenSSL 3.0.13 (openssl s_server) on a
+loopback socket, 2026-12-26. Every line is a name and a value in hexadecimal.
+
+They are not handshakes that @oberon/tls can make alone. The protocol on the
+client's side was TLS, TLS.Messages and the layers below. The openssl command did
+what is missing there: it made the client's X25519 or P-256 key, computed the
+shared secret (pkeyutl -derive), and checked the server's Ed25519 signature over
+SignedContent under the key of its certificate (pkeyutl -verify -rawin). The
+server had a self-signed certificate made for that one connection.
+
+  Aes128     TLS_AES_128_GCM_SHA256
+  Aes256     TLS_AES_256_GCM_SHA384, with a session identifier
+  ChaCha     TLS_CHACHA20_POLY1305_SHA256, with a session identifier
+  Retry256   TLS_AES_256_GCM_SHA384 and a HelloRetryRequest for P-256
+
+From the server: flight, later, and by its own account the four traffic secrets
+(-keylogfile) and exporter (-keymatexport). From the client: hello, second, answer.
+The client then sent a line, a key update that asks for one, a line and
+close_notify. The server sent a line, a key update that asks for one, and a line.

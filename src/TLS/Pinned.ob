@@ -1,0 +1,102 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+
+(** One way to trust a server: it is the holder of one Ed25519 key, given here
+    as 32 bytes. No name, no date and no authority takes part. A program that
+    trusts this way says so by using this module and its Session. Nothing else
+    in the package leads here.
+
+    **No connection can be made yet.** That takes X25519 and the check of an
+    Ed25519 signature, and finding the key in an X.509 certificate, and
+    @oberon/crypto has none of them so far. Until it does, OpenEd25519 and
+    Handshake end the session with TLS.Unavailable where the missing part would
+    have to work. They never answer as if it had. *)
+MODULE TLS.Pinned;
+IMPORT Bytes, B := Crypto.Bytes, T := TLS, M := TLS.Messages;
+
+CONST
+  (** The bytes of an Ed25519 public key. RFC 8032 section 5.1.5. LIMITS.md#ed25519 *)
+  KeySize* = 32;
+
+TYPE
+  (** A TLS.Session that knows whom to expect. Every procedure of TLS takes it. *)
+  Session* = RECORD (T.Session)
+    pin: ARRAY KeySize OF BYTE;
+    protocol: ARRAY M.MaxProtocol OF BYTE; size: INTEGER
+  END;
+
+VAR
+  prefix: ARRAY 12 OF BYTE;      (* what comes before the key in a SubjectPublicKeyInfo. LIMITS.md#ed25519 *)
+
+(** Whether key, a DER SubjectPublicKeyInfo, is the Ed25519 key pin: Ok,
+    WrongKeyType for any other kind or form of key, or WrongKey. The time does
+    not tell where the keys differ. InvalidArgument: pin is not KeySize bytes. *)
+PROCEDURE CheckKey*(key, pin: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF LEN(pin) # KeySize THEN status := T.InvalidArgument
+  ELSIF (LEN(key) # LEN(prefix) + KeySize) OR ~Bytes.StartsWith(key, prefix) THEN status := T.WrongKeyType
+  ELSIF ~B.Equal(WINDOW(key, LEN(prefix), KeySize), pin) THEN status := T.WrongKey
+  ELSE status := T.Ok
+  END
+  RETURN status
+END CheckKey;
+
+(** Opens a session with the server that holds pin and speaks protocol, and no
+    other: a server that chooses no protocol is refused too.
+
+    For now it takes in both and then answers Unavailable, because the first
+    message carries an X25519 key. Nothing is sent. InvalidArgument: pin is not
+    KeySize bytes, or protocol not 1 to 255. The session is closed then. *)
+PROCEDURE OpenEd25519*(VAR s: Session; pin, protocol: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER; ok: BOOLEAN;
+BEGIN
+  T.Close(s); s.size := 0;
+  IF (LEN(pin) # KeySize) OR (LEN(protocol) = 0) OR (LEN(protocol) > M.MaxProtocol) THEN status := T.InvalidArgument
+  ELSE
+    ok := Bytes.Copy(pin, 0, KeySize, s.pin, 0) & Bytes.Copy(protocol, 0, LEN(protocol), s.protocol, 0); ASSERT(ok);
+    s.size := LEN(protocol); status := T.Refuse(s, T.Unavailable)
+  END
+  RETURN status
+END OpenEd25519;
+
+(* Whom the server claims to be, and whether it proves that. *)
+PROCEDURE Judge(VAR s: Session; work: ARRAY OF BYTE): INTEGER;
+VAR status, n: INTEGER; peer: T.Peer; list, key, extensions: Bytes.Range; chosen: ARRAY M.MaxProtocol OF BYTE;
+BEGIN
+  status := T.GetPeer(s, peer);
+  IF status = T.Ok THEN status := T.Protocol(s, chosen, n) END;
+  IF status # T.Ok THEN
+  ELSIF (s.size = 0) OR ~Bytes.Equal(WINDOW(chosen, 0, n), WINDOW(s.protocol, 0, s.size)) THEN status := T.WrongProtocol
+  ELSIF peer.scheme # M.Ed25519 THEN status := T.WrongKeyType
+  ELSIF peer.rawKey THEN
+    list := peer.certificates;
+    IF M.NextCertificate(work, list, key, extensions) THEN status := CheckKey(WINDOW(work, key.start, key.count), s.pin)
+    ELSE status := T.Malformed
+    END
+  END;
+  (* What is left is to find the key in a certificate, and to check the
+     signature over T.SignedContent. *)
+  IF status = T.Ok THEN status := T.Unavailable END
+  RETURN status
+END Judge;
+
+(** TLS.Handshake for this way to trust: it answers what that asks for itself,
+    and never answers NeedShare, NeedSecret or NeedPeer. When the server has
+    shown itself it fails with WrongProtocol, WrongKeyType or WrongKey, and
+    with Unavailable where it cannot decide. For now it never ends with Ok. *)
+PROCEDURE Handshake*(VAR s: Session; VAR work: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := T.Handshake(s, work);
+  IF (status = T.NeedShare) OR (status = T.NeedSecret) THEN status := T.Refuse(s, T.Unavailable)
+  ELSIF status = T.NeedPeer THEN status := T.Refuse(s, Judge(s, work))
+  END
+  RETURN status
+END Handshake;
+
+BEGIN
+  (* SEQUENCE { SEQUENCE { 1.3.101.112 } BIT STRING }, RFC 8410 section 4 *)
+  prefix[0] := 30H; prefix[1] := 2AH; prefix[2] := 30H; prefix[3] := 5; prefix[4] := 6; prefix[5] := 3;
+  prefix[6] := 2BH; prefix[7] := 65H; prefix[8] := 70H; prefix[9] := 3; prefix[10] := 21H; prefix[11] := 0
+END TLS.Pinned.

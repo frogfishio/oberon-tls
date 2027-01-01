@@ -1,0 +1,397 @@
+;; SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft
+;; SPDX-License-Identifier: MIT
+;;
+;; The key schedule of TLS 1.3 with SHA-256, written from RFC 8446 section 7,
+;; RFC 5869 and RFC 2104, and the generator of tests/src/Published.ob and
+;; tests/src/Recorded.ob. It needs Captain 0.7.3 build 1000 or later.
+;;
+;;   captain build tests/model/tls13.capt -o tls13.capb
+;;   captain run tls13.capb write tests=$PWD/tests --allow-write $PWD/tests
+;;   captain run tls13.capb check tests=$PWD/tests     fails if it would change
+;;
+;; It reads the traces of RFC 8448, kept whole in tests/vectors/rfc, and writes
+;; nothing unless its own schedule gives every secret, key, iv and verify_data
+;; that the RFC publishes for them, from the shared secret and the messages.
+;; What the RFC does not have, exported keying material and the key after a key
+;; update, the model computes from the published secrets.
+;;
+;; The connections in tests/vectors/openssl are carried over as they are. The
+;; README there says how they were made.
+;;
+;; It shares no code with the library. Everything is lowercase hexadecimal text.
+module Tls::Model.
+
+use Std::Text.
+use Std::Words.
+
+problem why: Text -> Err [ ret Err { kind: #CheckFailed, message: why }. ].
+
+struct Entry { section: i32, action: Text, name: Text, hex: Text }.
+struct Published { entries: List[Entry] }.
+
+;; --- bytes -------------------------------------------------------------------
+
+digitOf unit: i32 -> i32 [ ret (unit >= 97) ifTrue: [ unit - 87 ] ifFalse: [ unit - 48 ]. ].
+
+octets hex: Text -> List[i32] [
+  units := (hex codePoints).
+  out := List empty: i32.
+  i := 0.
+  [ i < (units count) ] whileTrue: [
+    out := out push: ((digitOf unit: (units at: i)) * 16) + (digitOf unit: (units at: i + 1)).
+    i := i + 2.
+  ].
+  ret out.
+].
+
+number value: i64 bytes: i32 -> Text [ ret ((Octets integer: value bytes: bytes order: #Big) hex). ].
+size hex: Text -> i32 [ ret (hex size) / 2. ].
+hexOf plain: Text -> Text [ ret ((Octets fromUtf8: plain) hex). ].
+
+sha256 hex: Text -> Text [
+  data := (Octets fromHex: hex) ifOk: [ :o | o ] ifFail: [ :e | ret "not hexadecimal" ].
+  ret ((data sha256) hex).
+].
+
+;; --- HMAC (RFC 2104), HKDF (RFC 5869) and the labels of RFC 8446 7.1 ----------
+
+pad key: Text with: i64 -> Text [
+  out := List empty: Text.
+  bytes := octets hex: key.
+  i := 0.
+  [ i < 64 ] whileTrue: [
+    b := (i < (bytes count)) ifTrue: [ (bytes at: i) as: i64 ] ifFalse: [ 0 as: i64 ].
+    out := out push: (number value: (Words xor: b with: with) bytes: 1).
+    i := i + 1.
+  ].
+  ret out join: "".
+].
+
+;; A key is at most 64 bytes here.
+hmac key: Text text: Text -> Text [
+  inner := sha256 hex: ((pad key: key with: (54 as: i64)) append: text).
+  ret sha256 hex: ((pad key: key with: (92 as: i64)) append: inner).
+].
+
+expand prk: Text info: Text size: i32 -> Text [
+  out := "".
+  last := "".
+  n := 1.
+  [ (out size) < (size * 2) ] whileTrue: [
+    last := hmac key: prk text: ((last append: info) append: (number value: (n as: i64) bytes: 1)).
+    out := out append: last.
+    n := n + 1.
+  ].
+  ret (Octets fromHex: out) ifOk: [ :o | first hex: out count: size ] ifFail: [ :e | "" ].
+].
+
+first hex: Text count: i32 -> Text [
+  letters := (hex characters).
+  out := List empty: Text.
+  i := 0.
+  [ i < (count * 2) ] whileTrue: [ out := out push: (letters at: i). i := i + 1 ].
+  ret out join: "".
+].
+
+label secret: Text name: Text context: Text size: i32 -> Text [
+  full := hexOf plain: ("tls13 " append: name).
+  info := (number value: (size as: i64) bytes: 2) append: (number value: ((size hex: full) as: i64) bytes: 1).
+  info := info append: full.
+  info := (info append: (number value: ((size hex: context) as: i64) bytes: 1)) append: context.
+  ret expand prk: secret info: info size: size.
+].
+
+derive secret: Text name: Text messages: Text -> Text [
+  ret label secret: secret name: name context: (sha256 hex: messages) size: 32.
+].
+
+zeros x: i32 -> Text [ ret "0000000000000000000000000000000000000000000000000000000000000000". ].
+
+;; RFC 8446 7.5.
+exported master: Text name: Text context: Text size: i32 -> Text [
+  own := derive secret: master name: name messages: "".
+  ret label secret: own name: "exporter" context: (sha256 hex: context) size: size.
+].
+
+;; --- the text of RFC 8448 ----------------------------------------------------
+
+isHex word: Text -> bool [
+  ((word size) = 2) ifFalse: [ ret false ].
+  ok := true.
+  (word codePoints) forEach: [ :u | (((u >= 48) & (u <= 57)) | ((u >= 97) & (u <= 102))) ifFalse: [ ok := false ] ].
+  ret ok.
+].
+
+words line: Text -> List[Text] [ ret (split text: (line trimmed) on: " ") select: [ :w | (w != "") ]. ].
+
+;; Page breaks, running heads and empty lines.
+noise line: Text -> bool [
+  t := (line trimmed).
+  ret (((t = "") | (t startsWith: "Thomson  ")) | ((t contains: "TLS 1.3 Traces                 January 2019")))
+].
+
+;; Every "name (n octets):  bytes" of the document, with the section it is in
+;; and the step ("{client}  send alert record:") that it belongs to.
+entries text: Text -> Result[List[Entry]] [
+  out := List empty: Entry.
+  section := 0.
+  action := "".
+  open := false.
+  name := "".
+  left := 0.
+  bytes := List empty: Text.
+  (text lines) forEach: [ :raw |
+    line := raw.
+    (noise line: line) ifFalse: [
+      more := words line: line.
+      (left > 0) ifTrue: [
+        more forEach: [ :w |
+          ((left > 0) & (isHex word: w)) ifFalse: [ ret Fail { err: (problem why: ("a value is not as long as it says: " append: name)) } ].
+          bytes := bytes push: w. left := left - 1 ].
+        (left = 0) ifTrue: [ out := out push: Entry { section: section, action: action, name: name, hex: (bytes join: "") } ].
+      ] ifFalse: [
+        (line startsWith: "   ") ifFalse: [
+          head := split text: line on: ".".
+          (Int parse: (head at: 0)) ifOk: [ :n | section := n. action := "" ] ifFail: [ :e | open := false ].
+        ].
+        t := (line trimmed).
+        open ifTrue: [ action := (action append: " ") append: t. open := (((t endsWith: ":") | (t endsWith: ")")) not) ] ifFalse: [
+          ((t startsWith: "{client}") | (t startsWith: "{server}")) ifTrue: [
+            action := t. open := (((t endsWith: ":") | (t endsWith: ")")) not)
+          ].
+        ].
+        (t contains: " octets):") ifTrue: [
+          parts := split text: t on: " (".
+          name := parts at: 0.
+          rest := parts at: 1.
+          count := split text: rest on: " ".
+          left := (Int parse: (count at: 0)) ifOk: [ :n | n ] ifFail: [ :e | ret Fail { err: e } ].
+          bytes := List empty: Text.
+          tail := split text: rest on: "):".
+          (words line: (tail at: 1)) forEach: [ :w | bytes := bytes push: w. left := left - 1 ].
+          (left = 0) ifTrue: [ out := out push: Entry { section: section, action: action, name: name, hex: (bytes join: "") } ].
+        ].
+      ].
+    ].
+  ].
+  ret Ok { v: out }.
+].
+
+;; The value of a name in the k-th step of a section that begins with action,
+;; or an empty text.
+value all: List[Entry] section: i32 action: Text name: Text k: i32 -> Text [
+  seen := 0.
+  found := "".
+  all forEach: [ :e |
+    ((((e section) = section) & ((e action) startsWith: action)) & ((e name) = name)) ifTrue: [
+      (seen = k) ifTrue: [ found := (e hex) ].
+      seen := seen + 1.
+    ].
+  ].
+  ret found.
+].
+
+;; --- one trace ---------------------------------------------------------------
+
+literal text: Text -> Text [ ret ("\"" append: text) append: "\"::bytes". ].
+line name: Text hex: Text -> Text [ ret ((("  Check.Decode(" append: (literal text: hex)) append: ", t.") append: name) append: ")". ].
+
+same got: Text wanted: Text what: Text section: i32 -> Result[i32] [
+  ((got = wanted) & (got != "")) ifFalse: [
+    ret Fail { err: (problem why: (("the model differs from RFC 8448 section " append: (Text from: section)) append: (": " append: what))) }
+  ].
+  ret Ok { v: 1 }.
+].
+
+trace all: List[Entry] section: i32 -> Result[List[Text]] [
+  s := section.
+  construct := "construct a".
+  h1 := value all: all section: s action: "{client}  construct a ClientHello" name: "ClientHello" k: 0.
+  h2 := value all: all section: s action: "{client}  construct a ClientHello" name: "ClientHello" k: 1.
+  sh1 := value all: all section: s action: "{server}  construct a ServerHello" name: "ServerHello" k: 0.
+  sh2 := value all: all section: s action: "{server}  construct a ServerHello" name: "ServerHello" k: 1.
+  retried := (h2 != "").
+  retry := retried ifTrue: [ sh1 ] ifFalse: [ "" ].
+  hello := retried ifTrue: [ sh2 ] ifFalse: [ sh1 ].
+  ee := value all: all section: s action: "{server}  construct an EncryptedExtensions" name: "EncryptedExtensions" k: 0.
+  request := value all: all section: s action: "{server}  construct a CertificateRequest" name: "CertificateRequest" k: 0.
+  certificate := value all: all section: s action: "{server}  construct a Certificate " name: "Certificate" k: 0.
+  verify := value all: all section: s action: "{server}  construct a CertificateVerify" name: "CertificateVerify" k: 0.
+  finished := value all: all section: s action: "{server}  construct a Finished" name: "Finished" k: 0.
+  mine := (value all: all section: s action: "{client}  construct a Certificate " name: "Certificate" k: 0)
+    append: (value all: all section: s action: "{client}  construct a CertificateVerify" name: "CertificateVerify" k: 0).
+  clientFinished := value all: all section: s action: "{client}  construct a Finished" name: "Finished" k: 0.
+
+  ;; the messages before each secret (RFC 8446 4.4.1)
+  begin := retried ifTrue: [ ((("fe000020" append: (sha256 hex: h1)) append: retry) append: h2) append: hello ] ifFalse: [ h1 append: hello ].
+  signed := ((begin append: ee) append: request) append: certificate.
+  before := signed append: verify.
+  whole := before append: finished.
+
+  shared := value all: all section: s action: "{server}  extract secret \"handshake\"" name: "IKM" k: 0.
+  early := hmac key: (zeros x: 0) text: (zeros x: 0).
+  handshake := hmac key: (derive secret: early name: "derived" messages: "") text: shared.
+  master := hmac key: (derive secret: handshake name: "derived" messages: "") text: (zeros x: 0).
+  chs := derive secret: handshake name: "c hs traffic" messages: begin.
+  shs := derive secret: handshake name: "s hs traffic" messages: begin.
+  cap := derive secret: master name: "c ap traffic" messages: whole.
+  sap := derive secret: master name: "s ap traffic" messages: whole.
+  exp := derive secret: master name: "exp master" messages: whole.
+
+  a := try same got: early wanted: (value all: all section: s action: "{server}  extract secret \"early\"" name: "secret" k: 0) what: "early" section: s.
+  a := try same got: handshake wanted: (value all: all section: s action: "{server}  extract secret \"handshake\"" name: "secret" k: 0) what: "handshake" section: s.
+  a := try same got: master wanted: (value all: all section: s action: "{server}  extract secret \"master\"" name: "secret" k: 0) what: "master" section: s.
+  a := try same got: chs wanted: (value all: all section: s action: "{server}  derive secret \"tls13 c hs" name: "expanded" k: 0) what: "c hs traffic" section: s.
+  a := try same got: shs wanted: (value all: all section: s action: "{server}  derive secret \"tls13 s hs" name: "expanded" k: 0) what: "s hs traffic" section: s.
+  a := try same got: cap wanted: (value all: all section: s action: "{server}  derive secret \"tls13 c ap" name: "expanded" k: 0) what: "c ap traffic" section: s.
+  a := try same got: sap wanted: (value all: all section: s action: "{server}  derive secret \"tls13 s ap" name: "expanded" k: 0) what: "s ap traffic" section: s.
+  a := try same got: exp wanted: (value all: all section: s action: "{server}  derive secret \"tls13 exp" name: "expanded" k: 0) what: "exp master" section: s.
+  verifyOf := hmac key: (label secret: shs name: "finished" context: "" size: 32) text: (sha256 hex: before).
+  a := try same got: ("14000020" append: verifyOf) wanted: finished what: "the server's Finished" section: s.
+  verifyOf := hmac key: (label secret: chs name: "finished" context: "" size: 32) text: (sha256 hex: (whole append: mine)).
+  a := try same got: ("14000020" append: verifyOf) wanted: clientFinished what: "the client's Finished" section: s.
+
+  keys := List empty: Text.
+  steps := #( "{server}  derive write traffic keys for handshake", "{server}  derive read traffic keys for handshake",
+    "{server}  derive write traffic keys for application", "{client}  derive write traffic keys for application" ).
+  secrets := #( shs, chs, sap, cap ).
+  names := #( "serverHandshake", "clientHandshake", "serverData", "clientData" ).
+  k := 0.
+  [ k < 4 ] whileTrue: [
+    key := label secret: (secrets at: k) name: "key" context: "" size: 16.
+    iv := label secret: (secrets at: k) name: "iv" context: "" size: 12.
+    a := try same got: key wanted: (value all: all section: s action: (steps at: k) name: "key expanded" k: 0) what: (names at: k) section: s.
+    a := try same got: iv wanted: (value all: all section: s action: (steps at: k) name: "iv expanded" k: 0) what: (names at: k) section: s.
+    keys := keys push: (line name: ((names at: k) append: ".secret") hex: (secrets at: k)).
+    keys := keys push: (line name: ((names at: k) append: ".key") hex: key).
+    keys := keys push: (line name: ((names at: k) append: ".iv") hex: iv).
+    k := k + 1.
+  ].
+  next := label secret: sap name: "traffic upd" context: "" size: 32.
+
+  record := "complete record".
+  ;; what the server sends up to its Finished, and the client in answer
+  flight := retried ifTrue: [ "" ] ifFalse: [ value all: all section: s action: "{server}  send handshake" name: record k: 0 ].
+  retryRecord := retried ifTrue: [ value all: all section: s action: "{server}  send handshake" name: record k: 0 ] ifFalse: [ "" ].
+  retried ifTrue: [ flight := value all: all section: s action: "{server}  send handshake" name: record k: 1 ].
+  flight := flight append: (value all: all section: s action: "{server}  send change_cipher_spec" name: record k: 0).
+  flight := flight append: (value all: all section: s action: "{server}  send handshake" name: record k: (retried ifTrue: [ 2 ] ifFalse: [ 1 ])).
+  answer := (value all: all section: s action: "{client}  send change_cipher_spec" name: record k: 0)
+    append: (value all: all section: s action: "{client}  send handshake" name: record k: (retried ifTrue: [ 2 ] ifFalse: [ 1 ])).
+
+  out := (#( (line name: "hello" hex: h1), (line name: "second" hex: h2),
+    (line name: "helloRecord" hex: (value all: all section: s action: "{client}  send handshake" name: record k: 0)),
+    (line name: "retry" hex: retry), (line name: "retryRecord" hex: retryRecord), (line name: "serverHello" hex: hello),
+    (line name: "shared" hex: shared), (line name: "extensions" hex: ee), (line name: "request" hex: request),
+    (line name: "certificate" hex: certificate), (line name: "verify" hex: verify), (line name: "finished" hex: finished),
+    (line name: "answer" hex: (mine append: clientFinished)), (line name: "answerRecord" hex: answer),
+    (line name: "flight" hex: flight), (line name: "signed" hex: (sha256 hex: signed)),
+    (line name: "whole" hex: (sha256 hex: whole)) )).
+  keys forEach: [ :l | out := out push: l ].
+  data := "send application_data".
+  out := out push: (line name: "ticket" hex: (value all: all section: s action: "{server}  construct a NewSessionTicket" name: "NewSessionTicket" k: 0)).
+  out := out push: (line name: "ticketRecord" hex: (((s = 3) ifTrue: [ value all: all section: s action: "{server}  send handshake" name: record k: 2 ] ifFalse: [ "" ]))).
+  out := out push: (line name: "clientSays" hex: (value all: all section: s action: "{client}  send application_data" name: "payload" k: 0)).
+  out := out push: (line name: "clientRecord" hex: (value all: all section: s action: "{client}  send application_data" name: record k: 0)).
+  out := out push: (line name: "serverSays" hex: (value all: all section: s action: "{server}  send application_data" name: "payload" k: 0)).
+  out := out push: (line name: "serverRecord" hex: (value all: all section: s action: "{server}  send application_data" name: record k: 0)).
+  out := out push: (line name: "clientClose" hex: (value all: all section: s action: "{client}  send alert" name: record k: 0)).
+  out := out push: (line name: "serverClose" hex: (value all: all section: s action: "{server}  send alert" name: record k: 0)).
+  binding := hexOf plain: "EXPORTER-Channel-Binding".
+  out := out push: (line name: "exporter" hex: (exported master: exp name: "EXPORTER-Channel-Binding" context: "" size: 32)).
+  out := out push: (line name: "exporterLong" hex: (exported master: exp name: "a label" context: (hexOf plain: "a context") size: 77)).
+  out := out push: (line name: "next.secret" hex: next).
+  out := out push: (line name: "next.key" hex: (label secret: next name: "key" context: "" size: 16)).
+  out := out push: (line name: "next.iv" hex: (label secret: next name: "iv" context: "" size: 12)).
+  ret Ok { v: out }.
+].
+
+;; --- the Oberon modules -------------------------------------------------------
+
+template name: Text about: Text -> Text [
+  ret (#(
+    "(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)",
+    "(* SPDX-License-Identifier: MIT *)",
+    "",
+    "(* Generated by tests/model/tls13.capt. Do not edit. *)",
+    about,
+    (("MODULE " append: name) append: ";"),
+    "IMPORT Check, Trace;",
+    "", "" )) join: "\n".
+].
+
+procedure name: Text record: Text calls: List[Text] -> Text [
+  head := ((("PROCEDURE " append: name) append: "*(VAR t: Trace.") append: record) append: ");\nBEGIN\n".
+  ret (((head append: (calls join: ";\n")) append: "\nEND ") append: name) append: ";\n\n".
+].
+
+published tests: Path -> Result[Text] [
+  file := try readFileOctets root: tests relativePath: "vectors/rfc/rfc8448.txt" maxBytes: 1MiB.
+  ((((file content) sha256) hex) = "6564d1376d1ec744fc7a9993da15ebc1b9be361908b166091f47ef605c537fba")
+    ifFalse: [ ret Fail { err: (problem why: "rfc8448.txt is not the recorded file") } ].
+  text := try Text fromUtf8: (file content).
+  all := try entries text: text.
+  out := template name: "Published" about: "(* The traces of RFC 8448 sections 3, 5, 6 and 7, and what follows from them. *)".
+  a := try trace all: all section: 3.
+  b := try trace all: all section: 5.
+  c := try trace all: all section: 6.
+  d := try trace all: all section: 7.
+  out := out append: (procedure name: "Simple" record: "Published" calls: a).
+  out := out append: (procedure name: "Retried" record: "Published" calls: b).
+  out := out append: (procedure name: "Requested" record: "Published" calls: c).
+  out := out append: (procedure name: "Compatible" record: "Published" calls: d).
+  ret Ok { v: (out append: "END Published.\n") }.
+].
+
+recordings x: i32 -> List[Text] [ ret #( "Aes128", "Aes256", "ChaCha", "Retry256" ). ].
+
+recorded tests: Path -> Result[Text] [
+  out := template name: "Recorded" about: "(* Connections to OpenSSL's server. tests/vectors/openssl/README says how they were made. *)".
+  names := recordings x: 0.
+  i := 0.
+  [ i < (names count) ] whileTrue: [
+    name := names at: i.
+    file := try readFileOctets root: tests relativePath: (("vectors/openssl/" append: name) append: ".txt") maxBytes: 1MiB.
+    text := try Text fromUtf8: (file content).
+    calls := ((text lines) reject: [ :l | ((l trimmed) = "") | (l startsWith: "#") ]) collect: [ :l |
+      w := split text: (l trimmed) on: " ".
+      hex := ((w count) > 1) ifTrue: [ w at: 1 ] ifFalse: [ "" ].
+      line name: (w at: 0) hex: hex
+    ].
+    out := out append: (procedure name: name record: "Recorded" calls: calls).
+    i := i + 1.
+  ].
+  ret Ok { v: (out append: "END Recorded.\n") }.
+].
+
+;; --- entries -----------------------------------------------------------------
+
+compare tests: Path file: Text wanted: Text -> Result[Text] [
+  held := try readFileOctets root: tests relativePath: file maxBytes: 16MiB.
+  text := try Text fromUtf8: (held content).
+  (text = wanted) ifFalse: [ ret Fail { err: (problem why: ("stale: " append: file)) } ].
+  ret Ok { v: file }.
+].
+
+replace tests: Path file: Text wanted: Text -> Result[Text] [
+  state := try observePath root: tests relativePath: file.
+  ((state kind) != #Missing) ifTrue: [ try removeTree root: tests relativePath: file maxEntries: 1 maxDepth: 1 ].
+  try createFileOctets root: tests relativePath: file content: (Octets fromUtf8: wanted) mode: 420.
+  ret Ok { v: file }.
+].
+
+export check tests: Path -> Result[Text] [
+  a := try published tests: tests.
+  b := try recorded tests: tests.
+  c := try compare tests: tests file: "src/Published.ob" wanted: a.
+  d := try compare tests: tests file: "src/Recorded.ob" wanted: b.
+  ret Ok { v: "both modules are current" }.
+].
+
+export write tests: Path -> Result[Text] [
+  a := try published tests: tests.
+  b := try recorded tests: tests.
+  c := try replace tests: tests file: "src/Published.ob" wanted: a.
+  d := try replace tests: tests file: "src/Recorded.ob" wanted: b.
+  ret Ok { v: "wrote both modules" }.
+].
